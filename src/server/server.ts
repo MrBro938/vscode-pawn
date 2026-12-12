@@ -1043,7 +1043,7 @@ const getCompletionSources = (uri: string): CompletionSourcesSnapshot => {
             const cachedAnalysis = getCachedAnalysis(staleUri);
             let analysis: PawnAnalysis | undefined;
             if (cachedAnalysis && cachedAnalysis.text === text) {
-              analysis = cachedAnalysis.analysis;
+              analysis = cachedAnalysis;
             }
 
             if (!analysis) {
