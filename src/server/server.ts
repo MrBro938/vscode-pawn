@@ -136,6 +136,7 @@ const writeServerRuntimeSnapshot = () => {
       semanticTokenRangeEntries: semanticTokensCache.size,
       semanticTokenContexts: semanticTokensContextCache.size,
       semanticTokenProjectIndexes: semanticTokensProjectSymbolsCache.size,
+      colorDefineEntries: pawnColorDefineFileCache.size,
     })
   );
 };
@@ -246,7 +247,7 @@ const markCompletionSourceStale = (uri: string) => {
   });
 };
 const functionSearchIndexCache =
-  new FunctionSearchIndexCache<PawnFunction, PawnDefinition>(8);
+  new FunctionSearchIndexCache<PawnFunction, PawnDefinition>(4);
 const invalidateFunctionSearchIndexes = () => functionSearchIndexCache.clear();
 let semanticTokensRefreshSupported = false;
 
@@ -703,8 +704,8 @@ const collectSymbols = (textDocument: TextDocument) => {
     const analysis = cachedAnalysis?.text === text
       ? cachedAnalysis
       : analyzePawnMeasured(textDocument.uri, text);
-    cacheAnalysis(textDocument.uri, analysis);
     indexedSymbolTexts.add(textDocument.uri);
+    cacheAnalysis(textDocument.uri, analysis);
   });
 };
 
@@ -1161,14 +1162,14 @@ const getFunctionSearchUris = (sourceUri: string): Set<string> => {
 };
 
 interface PawnColorDefineFileCacheEntry {
-  text: string;
+  version: number;
   definitions: PawnColorDefineExpression[];
 }
 
-// Keep lightweight #define parsing separate from full Pawn analysis. The large
-// gamemode is scanned only when its source text changes, not for every viewport
-// request or every color token.
+// Keep lightweight #define parsing separate from full Pawn analysis. Store parsed
+// definitions and a source version, not an additional full copy of every file.
 const pawnColorDefineFileCache = new Map<string, PawnColorDefineFileCacheEntry>();
+const MAX_PAWN_COLOR_DEFINE_CACHE_ENTRIES = 256;
 
 const getPawnColorDefines = (sourceUri: string): PawnColorDefine[] => {
   const includedUris = getIncludedFileUris(sourceUri, includeGraph);
@@ -1181,13 +1182,22 @@ const getPawnColorDefines = (sourceUri: string): PawnColorDefine[] => {
     const text = getDocumentText(uri);
     if (text === undefined) return;
 
+    const version = getSemanticTokensFileVersion(uri);
     let cached = pawnColorDefineFileCache.get(uri);
-    if (!cached || cached.text !== text) {
+    if (!cached || cached.version !== version) {
       cached = {
-        text,
+        version,
         definitions: extractPawnColorDefineExpressions(text),
       };
-      pawnColorDefineFileCache.set(uri, cached);
+    }
+
+    // Promote the entry on use to keep this a true LRU.
+    pawnColorDefineFileCache.delete(uri);
+    pawnColorDefineFileCache.set(uri, cached);
+    while (pawnColorDefineFileCache.size > MAX_PAWN_COLOR_DEFINE_CACHE_ENTRIES) {
+      const oldestUri = pawnColorDefineFileCache.keys().next().value;
+      if (oldestUri === undefined) break;
+      pawnColorDefineFileCache.delete(oldestUri);
     }
 
     cached.definitions.forEach((definition) => {

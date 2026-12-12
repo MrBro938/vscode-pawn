@@ -213,7 +213,10 @@ export const getIncludedFileUris = (
   }
 
   const cached = graphCache.get(sourceUri);
-  if (cached) return cached;
+  if (cached) {
+    touchClosureCache(graphCache, sourceUri, cached);
+    return cached;
+  }
 
   const included = new Set<string>();
   const pending = [sourceUri];
@@ -319,7 +322,10 @@ export const getCompilationUnitUris = (
   }
 
   const cached = graphCache.get(sourceUri);
-  if (cached) return cached;
+  if (cached) {
+    touchClosureCache(graphCache, sourceUri, cached);
+    return cached;
+  }
 
   const reverse = new Map<string, Set<string>>();
   graph.forEach((targets, source) => {

@@ -56,16 +56,16 @@ const includeAnalysis = analyzePawn(includeText);
 const secondIncludeUri = "file:///workspace/dependencies/second.inc";
 const secondIncludeAnalysis = analyzePawn("new bool:g_Precedence;");
 const items = buildPawnCompletionItems(mainUri, cursorOffset, [
-  { uri: mainUri, analysis: mainAnalysis },
-  { uri: includeUri, analysis: includeAnalysis },
-  { uri: secondIncludeUri, analysis: secondIncludeAnalysis }
+  { uri: mainUri, symbols: mainAnalysis.symbols },
+  { uri: includeUri, symbols: includeAnalysis.symbols },
+  { uri: secondIncludeUri, symbols: secondIncludeAnalysis.symbols }
 ]);
 const byName = new Map(items.map((item) => [item.label.toLowerCase(), item]));
 
 const prefixedItems = buildPawnCompletionItems(mainUri, cursorOffset, [
-  { uri: mainUri, analysis: mainAnalysis },
-  { uri: includeUri, analysis: includeAnalysis },
-  { uri: secondIncludeUri, analysis: secondIncludeAnalysis }
+  { uri: mainUri, symbols: mainAnalysis.symbols },
+  { uri: includeUri, symbols: includeAnalysis.symbols },
+  { uri: secondIncludeUri, symbols: secondIncludeAnalysis.symbols }
 ], "G_IN");
 assert.ok(prefixedItems.length > 0, "prefix filtering should retain matching symbols");
 assert.ok(
@@ -83,7 +83,7 @@ assert.ok(
   "prefix filtering should skip non-matching functions before creating completion items"
 );
 const keywordPrefixItems = buildPawnCompletionItems(mainUri, cursorOffset, [
-  { uri: mainUri, analysis: mainAnalysis }
+  { uri: mainUri, symbols: mainAnalysis.symbols }
 ], "ret");
 assert.deepEqual(
   keywordPrefixItems.map((item) => item.filterText),
