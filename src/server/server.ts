@@ -78,6 +78,7 @@ import {
 } from "./includeGraph";
 import { resolveIncludeConfiguration } from "./includeConfig";
 import { PerformanceMonitor } from "../performance";
+import { PawnAnalysisCache } from "./analysisCache";
 import {
   appendCrashLog,
   createRuntimeSnapshot,
@@ -126,6 +127,15 @@ const writeServerRuntimeSnapshot = () => {
       lastActivityAt: lastServerActivityAt,
       shutdownRequestedByClient: serverExitRequested,
       openDocumentCount: documents.all().length,
+      indexedPawnFileCount: indexedPawnFiles.size,
+      indexedPawnTextCount: indexedPawnTexts.size,
+      analysisCacheEntries: analysisCache.size,
+      analysisCacheEstimatedWeight: analysisCache.weight,
+      analysisCacheWeightLimit: analysisCache.maxWeight,
+      completionSourceSnapshots: completionSourcesCache.size,
+      semanticTokenRangeEntries: semanticTokensCache.size,
+      semanticTokenContexts: semanticTokensContextCache.size,
+      semanticTokenProjectIndexes: semanticTokensProjectSymbolsCache.size,
     })
   );
 };
@@ -204,7 +214,15 @@ connection.onRequest("pawn/performanceStats", () => performanceStats.snapshot())
 
 const PARSE_DEBOUNCE_MS = 150;
 const pendingParses = new Map<string, ReturnType<typeof setTimeout>>();
-const analysisCache = new Map<string, { text: string; analysis: PawnAnalysis }>();
+const indexedSymbolTexts = new Set<string>();
+const analysisCache = new PawnAnalysisCache<PawnAnalysis>(
+  350_000,
+  96,
+  (uri) => {
+    indexedSymbolTexts.delete(uri);
+    removeDocumentSymbols(uri);
+  }
+);
 
 interface CompletionSourcesSnapshot {
   sources: PawnCompletionSource[];
@@ -217,7 +235,7 @@ interface CompletionSourcesSnapshot {
 // Completion source analyses change only when source text, the indexed file
 // set, include graph or search scope changes. A lazy analysis cache miss in an
 // unrelated file must not invalidate these prepared sources.
-const completionSourcesCache = new CompletionSourcesCache<CompletionSourcesSnapshot>(8);
+const completionSourcesCache = new CompletionSourcesCache<CompletionSourcesSnapshot>(4);
 const invalidateCompletionSources = () => completionSourcesCache.clear();
 
 // Ordinary source edits only stale the corresponding analysis in snapshots.
@@ -227,13 +245,12 @@ const markCompletionSourceStale = (uri: string) => {
     if (snapshot.sourceIndexByUri.has(uri)) snapshot.staleUris.add(uri);
   });
 };
-const indexedSymbolTexts = new Map<string, string>();
 const functionSearchIndexCache =
   new FunctionSearchIndexCache<PawnFunction, PawnDefinition>(8);
 const invalidateFunctionSearchIndexes = () => functionSearchIndexCache.clear();
 let semanticTokensRefreshSupported = false;
 
-interface SemanticTokensProjectSymbols extends SemanticTokensDependencySnapshot<PawnAnalysis> {
+interface SemanticTokensProjectSymbols extends SemanticTokensDependencySnapshot {
   projectKinds: Map<string, PawnSymbol["kind"]>;
   sourceSymbols: number;
 }
@@ -260,6 +277,14 @@ const bumpSemanticTokensFileVersion = (uri: string) => {
 };
 const getSemanticTokensFileVersion = (uri: string) =>
   semanticTokensFileVersions.get(uri) || 0;
+
+const getCachedAnalysis = (uri: string): PawnAnalysis | undefined =>
+  analysisCache.get(uri, getSemanticTokensFileVersion(uri));
+
+const cacheAnalysis = (uri: string, analysis: PawnAnalysis): void => {
+  const pinnedUris = new Set(documents.all().map((document) => document.uri));
+  analysisCache.set(uri, getSemanticTokensFileVersion(uri), analysis, pinnedUris);
+};
 
 const touchSemanticTokensProjectSymbols = (
   documentUri: string,
@@ -289,8 +314,7 @@ const isSemanticTokensContextCurrent = (
   const reason = getSemanticTokensDependencyInvalidationReason(
     context.projectSymbols,
     semanticTokensGraphGeneration,
-    getSemanticTokensFileVersion,
-    (uri) => analysisCache.get(uri)?.analysis
+    getSemanticTokensFileVersion
   );
   if (reason) {
     performanceStats.count("semanticTokens.contextValidationMisses");
@@ -309,11 +333,11 @@ const isSemanticTokensContextCurrent = (
 // Keep a small LRU of range responses plus one symbol-resolution context per
 // recently used document. The context is shared by all visible ranges.
 const semanticTokensCache = new Map<string, SemanticTokensCacheEntry>();
-const MAX_SEMANTIC_TOKEN_CACHE_ENTRIES = 24;
+const MAX_SEMANTIC_TOKEN_CACHE_ENTRIES = 12;
 const semanticTokensContextCache = new Map<string, SemanticTokensContext>();
-const MAX_SEMANTIC_TOKEN_CONTEXTS = 8;
+const MAX_SEMANTIC_TOKEN_CONTEXTS = 4;
 const semanticTokensProjectSymbolsCache = new Map<string, SemanticTokensProjectSymbols>();
-const MAX_SEMANTIC_TOKEN_PROJECT_INDEXES = 8;
+const MAX_SEMANTIC_TOKEN_PROJECT_INDEXES = 4;
 
 // Workspace include index. Each path suffix points to all matching files,
 // allowing includes to resolve independently of the including file's directory.
@@ -458,6 +482,8 @@ const unindexPawnFile = (uri: string, rebuildGraph = true) => {
   pawnColorDefineFileCache.delete(uri);
   indexedSymbolTexts.delete(uri);
   analysisCache.delete(uri);
+  indexedSymbolTexts.delete(uri);
+  semanticTokensFileVersions.delete(uri);
   removeDocumentSymbols(uri);
   const parts = filePath.split(path.sep);
 
@@ -673,18 +699,18 @@ const collectSymbols = (textDocument: TextDocument) => {
     removeDocumentSymbols(textDocument.uri);
     performanceStats.measure("analysis.parseDefinitions", () => parseDefinitions(textDocument));
     performanceStats.measure("analysis.parseFunctions", () => parseFunctions(textDocument));
-    const cachedAnalysis = analysisCache.get(textDocument.uri);
+    const cachedAnalysis = getCachedAnalysis(textDocument.uri);
     const analysis = cachedAnalysis?.text === text
-      ? cachedAnalysis.analysis
+      ? cachedAnalysis
       : analyzePawnMeasured(textDocument.uri, text);
-    analysisCache.set(textDocument.uri, { text, analysis });
-    indexedSymbolTexts.set(textDocument.uri, text);
+    cacheAnalysis(textDocument.uri, analysis);
+    indexedSymbolTexts.add(textDocument.uri);
   });
 };
 
 const ensureSymbolsIndexed = (uri: string) => {
   const text = getDocumentText(uri);
-  if (text === undefined || indexedSymbolTexts.get(uri) === text) return;
+  if (text === undefined || indexedSymbolTexts.has(uri)) return;
 
   const document = documents.get(uri) ||
     TextDocument.create(uri, "pawn", 1, text);
@@ -733,8 +759,16 @@ documents.onDidClose((event) => {
   if (pending) clearTimeout(pending);
   pendingParses.delete(event.document.uri);
 
-  // Keep the cached file snapshot and symbols when a tab closes. The file is
-  // still part of the workspace, and re-opening it should not force a reparse.
+  // A closed editor no longer needs its heavyweight parsed AST or range cache.
+  // Symbols and analyses are rebuilt lazily if the file is queried again.
+  analysisCache.delete(event.document.uri);
+  indexedSymbolTexts.delete(event.document.uri);
+  semanticTokensContextCache.delete(event.document.uri);
+  semanticTokensProjectSymbolsCache.delete(event.document.uri);
+  for (const key of semanticTokensCache.keys()) {
+    if (key.startsWith(`${event.document.uri}:`)) semanticTokensCache.delete(key);
+  }
+  completionSourcesCache.delete(event.document.uri);
 });
 
 const getIndexedUrisUnderPath = (uri: string): string[] => {
@@ -958,7 +992,7 @@ const getCompletionSources = (uri: string): CompletionSourcesSnapshot => {
       visibleUris.forEach((visibleUri) => {
         performanceStats.count("completion.filesVisited");
         const text = getDocumentText(visibleUri);
-        const analysisEntry = analysisCache.get(visibleUri);
+        const analysisEntry = getCachedAnalysis(visibleUri);
         if (!analysisEntry || analysisEntry.text !== text) {
           performanceStats.count("completion.filesParsedOnDemand");
         }
@@ -969,7 +1003,7 @@ const getCompletionSources = (uri: string): CompletionSourcesSnapshot => {
         );
         if (analysis) {
           sourceIndexByUri.set(visibleUri, sources.length);
-          sources.push({ uri: visibleUri, analysis });
+          sources.push({ uri: visibleUri, symbols: analysis.symbols });
           sourceSymbols += analysis.symbols.length;
         }
       });
@@ -994,7 +1028,7 @@ const getCompletionSources = (uri: string): CompletionSourcesSnapshot => {
           snapshot.staleUris,
           (staleUri) => {
             const text = getDocumentText(staleUri);
-            const cachedAnalysis = analysisCache.get(staleUri);
+            const cachedAnalysis = getCachedAnalysis(staleUri);
             // A current cached analysis is always safe to apply. Otherwise,
             // wait for the document's debounced background parse rather than
             // forcing a 500ms+ full-file parse in the completion request.
@@ -1006,7 +1040,7 @@ const getCompletionSources = (uri: string): CompletionSourcesSnapshot => {
 
             const previous = snapshot.sources[sourceIndex];
             const text = getDocumentText(staleUri);
-            const cachedAnalysis = analysisCache.get(staleUri);
+            const cachedAnalysis = getCachedAnalysis(staleUri);
             let analysis: PawnAnalysis | undefined;
             if (cachedAnalysis && cachedAnalysis.text === text) {
               analysis = cachedAnalysis.analysis;
@@ -1022,8 +1056,8 @@ const getCompletionSources = (uri: string): CompletionSourcesSnapshot => {
             }
             if (!analysis) return;
 
-            snapshot.sourceSymbols += analysis.symbols.length - previous.analysis.symbols.length;
-            snapshot.sources[sourceIndex] = { uri: staleUri, analysis };
+            snapshot.sourceSymbols += analysis.symbols.length - previous.symbols.length;
+            snapshot.sources[sourceIndex] = { uri: staleUri, symbols: analysis.symbols };
             performanceStats.count("completion.sourceCacheRefreshedFiles");
           }
         )
@@ -1095,15 +1129,15 @@ const getAnalysis = (uri: string): PawnAnalysis | undefined => {
   const text = getDocumentText(uri);
   if (text === undefined) return undefined;
 
-  const cached = analysisCache.get(uri);
+  const cached = getCachedAnalysis(uri);
   if (cached && cached.text === text) {
     performanceStats.count("analysis.cacheHits");
-    return cached.analysis;
+    return cached;
   }
 
   performanceStats.count("analysis.cacheMisses");
   const analysis = analyzePawnMeasured(uri, text);
-  analysisCache.set(uri, { text, analysis });
+  cacheAnalysis(uri, analysis);
   return analysis;
 };
 
@@ -1187,7 +1221,7 @@ const getWorkspaceAnalyses = (sourceUri?: string): WorkspacePawnAnalysis[] => {
     visibleUris.forEach((uri) => {
       if (!uris.has(uri) && uri !== sourceUri) return;
       performanceStats.count("workspace.analysisFilesVisited");
-      const before = analysisCache.get(uri);
+      const before = getCachedAnalysis(uri);
       const text = getDocumentText(uri);
       const needsParse = text !== undefined && (!before || before.text !== text);
       if (needsParse) performanceStats.count("workspace.analysisFilesParsedOnDemand");
@@ -1310,8 +1344,7 @@ const getSemanticTokensProjectSymbols = (
     ? getSemanticTokensDependencyInvalidationReason(
         cached,
         semanticTokensGraphGeneration,
-        getSemanticTokensFileVersion,
-        (uri) => analysisCache.get(uri)?.analysis
+        getSemanticTokensFileVersion
       )
     : undefined;
 
@@ -1338,6 +1371,8 @@ const getSemanticTokensProjectSymbols = (
     Math.max(0, includedUris.size - 1)
   );
 
+  let sourceSymbols = 0;
+  const projectKinds = new Map<string, PawnSymbol["kind"]>();
   const dependencies = performanceStats.measure(
     "semanticTokens.analysisPreparation",
     () => createSemanticTokensProjectDependencySnapshot(
@@ -1347,39 +1382,31 @@ const getSemanticTokensProjectSymbols = (
       getSemanticTokensFileVersion,
       (uri) => {
         performanceStats.count("semanticTokens.filesVisited");
-        const before = analysisCache.get(uri);
+        const before = getCachedAnalysis(uri);
         const text = getDocumentText(uri);
         if (text !== undefined && (!before || before.text !== text)) {
           performanceStats.count("semanticTokens.filesParsedOnDemand");
         }
-        return performanceStats.measure(
+        const analysis = performanceStats.measure(
           "semanticTokens.getAnalysis",
           () => getAnalysis(uri)
         );
-      }
-    )
-  );
+        if (!analysis) return undefined;
 
-  const sourceSymbols = Array.from(dependencies.sourceAnalyses.values())
-    .reduce((total, analysis) => total + analysis.symbols.length, 0);
-  const projectKinds = performanceStats.measure(
-    "semanticTokens.projectSymbolIndex",
-    () => {
-      const index = new Map<string, PawnSymbol["kind"]>();
-      dependencies.sourceAnalyses.forEach((analysis) => {
+        sourceSymbols += analysis.symbols.length;
         analysis.symbols.forEach((symbol) => {
-          if (!index.has(symbol.name) ||
+          if (!projectKinds.has(symbol.name) ||
               symbol.kind === "function" ||
               symbol.kind === "macro" ||
               symbol.kind === "enum" ||
               symbol.kind === "enumMember" ||
               symbol.kind === "type") {
-            index.set(symbol.name, symbol.kind);
+            projectKinds.set(symbol.name, symbol.kind);
           }
         });
-      });
-      return index;
-    }
+        return true;
+      }
+    )
   );
 
   const result: SemanticTokensProjectSymbols = {

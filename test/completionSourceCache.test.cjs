@@ -55,5 +55,9 @@ cache.clear();
 const rebuiltAfterInvalidation = cache.getOrCreate("main.pwn", build("after-change"));
 assert.equal(rebuiltAfterInvalidation.cacheHit, false, "source changes must be able to invalidate cached snapshots");
 assert.deepEqual(rebuiltAfterInvalidation.value, { value: "after-change" });
+assert.equal(cache.size, 1, "cache should expose its current size");
+assert.equal(cache.delete("main.pwn"), true, "closing a document should release its snapshot");
+assert.equal(cache.delete("main.pwn"), false);
+assert.equal(cache.size, 0);
 
 console.log("Completion source cache tests passed.");

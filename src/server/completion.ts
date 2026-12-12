@@ -3,12 +3,12 @@ import {
   CompletionItemKind,
   InsertTextFormat,
 } from "vscode-languageserver";
-import { PawnAnalysis, PawnSymbol, PawnSymbolKind } from "./analysis";
+import { PawnSymbol, PawnSymbolKind } from "./analysis";
 import { formatPawnCompletionDetail } from "./symbolDisplay";
 
 export interface PawnCompletionSource {
   uri: string;
-  analysis: PawnAnalysis;
+  symbols: readonly PawnSymbol[];
 }
 
 const localKinds = new Set<PawnSymbolKind>(["local", "parameter"]);
@@ -112,7 +112,7 @@ export const buildPawnCompletionItems = (
   };
 
   if (current) {
-    const visibleLocals = current.analysis.symbols
+    const visibleLocals = current.symbols
       .filter((symbol) =>
         localKinds.has(symbol.kind) &&
         symbol.start <= offset &&
@@ -128,8 +128,8 @@ export const buildPawnCompletionItems = (
     visibleLocals.forEach(add);
   }
 
-  orderedSources.forEach(({ analysis }) => {
-    analysis.symbols.forEach((symbol) => {
+  orderedSources.forEach(({ symbols }) => {
+    symbols.forEach((symbol) => {
       if (localKinds.has(symbol.kind)) return;
       add(symbol);
     });

@@ -1,55 +1,39 @@
 export type SemanticTokensDependencyInvalidationReason =
   | "graphChanged"
-  | "sourceVersionChanged"
-  | "analysisChanged";
+  | "sourceVersionChanged";
 
-export interface SemanticTokensDependencySnapshot<TAnalysis> {
+export interface SemanticTokensDependencySnapshot {
   graphGeneration: number;
   sourceVersions: ReadonlyMap<string, number>;
-  sourceAnalyses: ReadonlyMap<string, TAnalysis>;
 }
 
-export function getSemanticTokensDependencyInvalidationReason<TAnalysis>(
-  snapshot: SemanticTokensDependencySnapshot<TAnalysis>,
+export function getSemanticTokensDependencyInvalidationReason(
+  snapshot: SemanticTokensDependencySnapshot,
   currentGraphGeneration: number,
-  getSourceVersion: (uri: string) => number,
-  getCachedAnalysis: (uri: string) => TAnalysis | undefined
+  getSourceVersion: (uri: string) => number
 ): SemanticTokensDependencyInvalidationReason | undefined {
-  if (snapshot.graphGeneration !== currentGraphGeneration) {
-    return "graphChanged";
-  }
-
+  if (snapshot.graphGeneration !== currentGraphGeneration) return "graphChanged";
   for (const [uri, version] of snapshot.sourceVersions) {
-    if (getSourceVersion(uri) !== version) {
-      return "sourceVersionChanged";
-    }
-    if (getCachedAnalysis(uri) !== snapshot.sourceAnalyses.get(uri)) {
-      return "analysisChanged";
-    }
+    if (getSourceVersion(uri) !== version) return "sourceVersionChanged";
   }
-
   return undefined;
 }
 
-export function isSemanticTokensDependencySnapshotCurrent<TAnalysis>(
-  snapshot: SemanticTokensDependencySnapshot<TAnalysis>,
+export function isSemanticTokensDependencySnapshotCurrent(
+  snapshot: SemanticTokensDependencySnapshot,
   currentGraphGeneration: number,
-  getSourceVersion: (uri: string) => number,
-  getCachedAnalysis: (uri: string) => TAnalysis | undefined
+  getSourceVersion: (uri: string) => number
 ): boolean {
   return getSemanticTokensDependencyInvalidationReason(
     snapshot,
     currentGraphGeneration,
-    getSourceVersion,
-    getCachedAnalysis
+    getSourceVersion
   ) === undefined;
 }
 
-
 /**
- * Captures only files included by the active document, excluding the document
- * itself. Its local analysis can change independently while this project
- * symbol index remains valid.
+ * Captures versions for included sources that currently have an analysis.
+ * Only primitive version data is retained; AST token/symbol arrays are not.
  */
 export function createSemanticTokensProjectDependencySnapshot<TAnalysis>(
   documentUri: string,
@@ -57,42 +41,24 @@ export function createSemanticTokensProjectDependencySnapshot<TAnalysis>(
   includedUris: Iterable<string>,
   getSourceVersion: (uri: string) => number,
   getSourceAnalysis: (uri: string) => TAnalysis | undefined
-): SemanticTokensDependencySnapshot<TAnalysis> {
+): SemanticTokensDependencySnapshot {
   const sourceVersions = new Map<string, number>();
-  const sourceAnalyses = new Map<string, TAnalysis>();
-
   for (const uri of includedUris) {
     if (uri === documentUri) continue;
-    const analysis = getSourceAnalysis(uri);
-    if (analysis === undefined) continue;
-
+    if (getSourceAnalysis(uri) === undefined) continue;
     sourceVersions.set(uri, getSourceVersion(uri));
-    sourceAnalyses.set(uri, analysis);
   }
-
-  return {
-    graphGeneration,
-    sourceVersions,
-    sourceAnalyses,
-  };
+  return { graphGeneration, sourceVersions };
 }
-
 
 const OVERRIDING_SEMANTIC_SYMBOL_KINDS = new Set([
   "function", "macro", "enum", "enumMember", "type"
 ]);
 
-/**
- * The active document is visited before its includes by the original index.
- * Included declarations of overriding kinds win; otherwise prefer the active
- * document's declaration when the same name exists in both places.
- */
 export function resolveSemanticTokenSymbolKind<T extends string>(
   projectKind: T | undefined,
   documentKind: T | undefined
 ): T | undefined {
-  if (projectKind && OVERRIDING_SEMANTIC_SYMBOL_KINDS.has(projectKind)) {
-    return projectKind;
-  }
+  if (projectKind && OVERRIDING_SEMANTIC_SYMBOL_KINDS.has(projectKind)) return projectKind;
   return documentKind ?? projectKind;
 }

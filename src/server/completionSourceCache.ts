@@ -60,6 +60,14 @@ export class CompletionSourcesCache<T> {
     return { value, cacheHit: false };
   }
 
+  get size(): number {
+    return this.entries.size;
+  }
+
+  delete(key: string): boolean {
+    return this.entries.delete(key);
+  }
+
   forEachValue(callback: (value: T) => void): void {
     this.entries.forEach(callback);
   }

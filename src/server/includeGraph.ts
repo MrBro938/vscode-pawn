@@ -188,8 +188,19 @@ export const resolveIncludeUris = (
 
 export type PawnIncludeGraph = Map<string, Set<string>>;
 
+const MAX_INCLUDE_GRAPH_CLOSURE_CACHE_ENTRIES = 32;
 const compilationUnitCache = new WeakMap<PawnIncludeGraph, Map<string, Set<string>>>();
 const includedUrisCache = new WeakMap<PawnIncludeGraph, Map<string, Set<string>>>();
+
+const touchClosureCache = (cache: Map<string, Set<string>>, key: string, value: Set<string>): void => {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_INCLUDE_GRAPH_CLOSURE_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+};
 
 export const getIncludedFileUris = (
   sourceUri: string,
@@ -215,7 +226,7 @@ export const getIncludedFileUris = (
     });
   }
 
-  graphCache.set(sourceUri, included);
+  touchClosureCache(graphCache, sourceUri, included);
   return included;
 };
 
@@ -350,7 +361,7 @@ export const getCompilationUnitUris = (
   }
 
   compilationUnit.add(sourceUri);
-  graphCache.set(sourceUri, compilationUnit);
+  touchClosureCache(graphCache, sourceUri, compilationUnit);
   return compilationUnit;
 };
 
