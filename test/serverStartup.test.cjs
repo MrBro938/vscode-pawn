@@ -11,7 +11,7 @@ const run = async () => {
   const crashLogPath = path.join(tempDirectory, "crash.log");
   const snapshotPath = path.join(tempDirectory, "pawn-server-state.json");
   const serverPath = path.join(__dirname, "..", "out", "server", "server.js");
-  const child = fork(serverPath, ["--pawn-crash-log", crashLogPath], {
+  const child = fork(serverPath, ["--node-ipc", "--pawn-crash-log", crashLogPath], {
     stdio: ["ignore", "ignore", "pipe", "ipc"],
     windowsHide: true,
   });
