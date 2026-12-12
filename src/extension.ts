@@ -883,6 +883,13 @@ export function deactivate(): Thenable<void> | undefined {
     return undefined;
   }
 
+  // LanguageClient.stop() rejects when startup has already failed. Only call it
+  // while the client is starting or running; failed/stopped clients need cleanup only.
+  if (client.state !== State.Running && client.state !== State.Starting) {
+    cleanup();
+    return undefined;
+  }
+
   return client.stop().then(() => {
     cleanup();
   }, (error) => {

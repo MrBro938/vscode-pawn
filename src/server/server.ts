@@ -141,55 +141,7 @@ const writeServerRuntimeSnapshot = () => {
   );
 };
 
-if (crashLogPath) {
-  writeServerRuntimeSnapshot();
-  serverRuntimeHeartbeat = setInterval(writeServerRuntimeSnapshot, 15000);
-  serverRuntimeHeartbeat.unref();
 
-  process.on("uncaughtExceptionMonitor", (error: Error, origin: string) => {
-    uncaughtExceptionLogged = true;
-    writeServerRuntimeSnapshot();
-    appendCrashLog(
-      crashLogPath,
-      "Pawn Language Server uncaught exception",
-      error,
-      `Origin: ${origin}\nLast activity: ${lastServerActivity}\nLast activity time: ${lastServerActivityAt}`
-    );
-  });
-
-  process.on("warning", (warning: Error) => {
-    appendCrashLog(
-      crashLogPath,
-      "Pawn Language Server process warning",
-      warning,
-      `Last activity: ${lastServerActivity}`
-    );
-  });
-
-  process.on("beforeExit", (code) => {
-    if (serverExitRequested) return;
-    writeServerRuntimeSnapshot();
-    appendCrashLog(
-      crashLogPath,
-      "Pawn Language Server beforeExit",
-      `Node.js emitted beforeExit with code ${code} without an LSP exit notification.`,
-      `Last activity: ${lastServerActivity}\nLast activity time: ${lastServerActivityAt}`
-    );
-  });
-
-  process.on("exit", (code) => {
-    if (serverRuntimeHeartbeat) clearInterval(serverRuntimeHeartbeat);
-    if (!serverExitRequested || (code !== 0 && !uncaughtExceptionLogged)) {
-      writeServerRuntimeSnapshot();
-      appendCrashLog(
-        crashLogPath,
-        "Pawn Language Server process exit",
-        `Process exited with code ${code}. LSP exit notification received: ${serverExitRequested}. Uncaught exception logged: ${uncaughtExceptionLogged}.`,
-        `Last activity: ${lastServerActivity}\nLast activity time: ${lastServerActivityAt}`
-      );
-    }
-  });
-}
 
 connection.onExit(() => {
   serverExitRequested = true;
@@ -1170,6 +1122,58 @@ interface PawnColorDefineFileCacheEntry {
 // definitions and a source version, not an additional full copy of every file.
 const pawnColorDefineFileCache = new Map<string, PawnColorDefineFileCacheEntry>();
 const MAX_PAWN_COLOR_DEFINE_CACHE_ENTRIES = 256;
+
+// Runtime diagnostics read these caches, so register and capture the first
+// snapshot only after every cache included in the snapshot has initialized.
+if (crashLogPath) {
+  writeServerRuntimeSnapshot();
+  serverRuntimeHeartbeat = setInterval(writeServerRuntimeSnapshot, 15000);
+  serverRuntimeHeartbeat.unref();
+
+  process.on("uncaughtExceptionMonitor", (error: Error, origin: string) => {
+    uncaughtExceptionLogged = true;
+    writeServerRuntimeSnapshot();
+    appendCrashLog(
+      crashLogPath,
+      "Pawn Language Server uncaught exception",
+      error,
+      `Origin: ${origin}\nLast activity: ${lastServerActivity}\nLast activity time: ${lastServerActivityAt}`
+    );
+  });
+
+  process.on("warning", (warning: Error) => {
+    appendCrashLog(
+      crashLogPath,
+      "Pawn Language Server process warning",
+      warning,
+      `Last activity: ${lastServerActivity}`
+    );
+  });
+
+  process.on("beforeExit", (code) => {
+    if (serverExitRequested) return;
+    writeServerRuntimeSnapshot();
+    appendCrashLog(
+      crashLogPath,
+      "Pawn Language Server beforeExit",
+      `Node.js emitted beforeExit with code ${code} without an LSP exit notification.`,
+      `Last activity: ${lastServerActivity}\nLast activity time: ${lastServerActivityAt}`
+    );
+  });
+
+  process.on("exit", (code) => {
+    if (serverRuntimeHeartbeat) clearInterval(serverRuntimeHeartbeat);
+    if (!serverExitRequested || (code !== 0 && !uncaughtExceptionLogged)) {
+      writeServerRuntimeSnapshot();
+      appendCrashLog(
+        crashLogPath,
+        "Pawn Language Server process exit",
+        `Process exited with code ${code}. LSP exit notification received: ${serverExitRequested}. Uncaught exception logged: ${uncaughtExceptionLogged}.`,
+        `Last activity: ${lastServerActivity}\nLast activity time: ${lastServerActivityAt}`
+      );
+    }
+  });
+}
 
 const getPawnColorDefines = (sourceUri: string): PawnColorDefine[] => {
   const includedUris = getIncludedFileUris(sourceUri, includeGraph);
