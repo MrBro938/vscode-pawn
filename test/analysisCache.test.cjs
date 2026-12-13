@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { PawnAnalysisCache } = require("../out/server/analysisCache.js");
 
 const evicted = [];
-const cache = new PawnAnalysisCache(800, 3, (uri) => evicted.push(uri));
+const cache = new PawnAnalysisCache(700, 3, (uri) => evicted.push(uri));
 const analysis = (text, tokenCount, symbolCount = 0) => ({
   text,
   tokens: Array.from({ length: tokenCount }, () => ({})),

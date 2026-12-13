@@ -178,6 +178,15 @@ const analysisCache = new PawnAnalysisCache<PawnAnalysis>(
   96,
   (uri) => {
     indexedSymbolTexts.delete(uri);
+
+    // Semantic token ranges and contexts hold references to the analysis.
+    // Drop them with the AST cache entry so they cannot silently bypass its
+    // memory budget after the LRU evicts a file.
+    semanticTokensContextCache.delete(uri);
+    semanticTokensProjectSymbolsCache.delete(uri);
+    for (const key of semanticTokensCache.keys()) {
+      if (key.startsWith(`${uri}:`)) semanticTokensCache.delete(key);
+    }
   }
 );
 
