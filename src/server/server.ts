@@ -211,6 +211,38 @@ const navigationSourceCache = new PawnNavigationSourceCache(
   2048,
   64 * 1024 * 1024
 );
+
+interface NavigationSearchScopeIndex {
+  functions: Map<string, string>;
+  definitions: Map<string, string>;
+  estimatedWeight: number;
+}
+
+interface CompletionSearchScopeIndex {
+  allUris: string[];
+  urisByFirstCharacter: Map<string, string[]>;
+}
+
+const navigationSearchScopeCache = new Map<string, NavigationSearchScopeIndex>();
+const completionSearchScopeCache = new Map<string, CompletionSearchScopeIndex>();
+const MAX_SEARCH_SCOPE_CACHE_ENTRIES = 4;
+const MAX_NAVIGATION_SEARCH_SCOPE_WEIGHT = 16 * 1024 * 1024;
+
+const invalidateSearchScopeCaches = () => {
+  navigationLookupCache.clear();
+  navigationSearchScopeCache.clear();
+  completionSearchScopeCache.clear();
+};
+
+const touchSearchScopeCache = <T>(cache: Map<string, T>, key: string, value: T) => {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_SEARCH_SCOPE_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+};
 let semanticTokensRefreshSupported = false;
 
 interface SemanticTokensProjectSymbols extends SemanticTokensDependencySnapshot {
@@ -952,6 +984,39 @@ connection.onDocumentSymbol((params) => {
   return document ? getDocumentSymbols(document) : [];
 });
 
+const getCompletionSearchScopeIndex = (
+  uri: string,
+  visibleUris: Set<string>,
+  getSource: (visibleUri: string) => PawnCompletionSource | undefined
+): CompletionSearchScopeIndex => {
+  const cached = completionSearchScopeCache.get(uri);
+  if (cached) {
+    touchSearchScopeCache(completionSearchScopeCache, uri, cached);
+    performanceStats.count("completion.scopeIndexCacheHits");
+    return cached;
+  }
+
+  performanceStats.count("completion.scopeIndexCacheMisses");
+  const allUris = Array.from(visibleUris);
+  const mutableBuckets = new Map<string, string[]>();
+
+  allUris.forEach((visibleUri) => {
+    const source = getSource(visibleUri);
+    if (!source?.symbolsByPrefix) return;
+    source.symbolsByPrefix.forEach((_indices, key) => {
+      if (key.length !== 1) return;
+      const bucket = mutableBuckets.get(key);
+      if (bucket) bucket.push(visibleUri);
+      else mutableBuckets.set(key, [visibleUri]);
+    });
+  });
+
+  const index = { allUris, urisByFirstCharacter: mutableBuckets };
+  touchSearchScopeCache(completionSearchScopeCache, uri, index);
+  performanceStats.count("completion.scopeIndexFiles", allUris.length);
+  return index;
+};
+
 const buildCompletionItems = (
   uri: string,
   offset: number,
@@ -983,13 +1048,19 @@ const buildCompletionItems = (
     return source;
   };
 
-  performanceStats.count("completion.includeFiles", visibleUris.size);
+  const scopeIndex = getCompletionSearchScopeIndex(uri, visibleUris, getSource);
+  const normalizedPrefix = prefix.toLowerCase();
+  const candidateUris = normalizedPrefix
+    ? scopeIndex.urisByFirstCharacter.get(normalizedPrefix[0]) || []
+    : scopeIndex.allUris;
+
+  performanceStats.count("completion.includeFiles", candidateUris.length);
   const items = performanceStats.measure(
     "completion.buildItems",
     () => buildPawnCompletionItemsFromSourceProvider(
       uri,
       offset,
-      visibleUris,
+      candidateUris,
       getSource,
       prefix
     )
@@ -998,7 +1069,7 @@ const buildCompletionItems = (
   performanceStats.count("completion.sourceSymbols", sourceSymbols);
   performanceStats.count("completion.sourceCacheEntries", completionSourceCache.size);
   performanceStats.count("completion.sourceCacheWeight", completionSourceCache.weight);
-  performanceStats.count("completion.sources", visibleUris.size);
+  performanceStats.count("completion.sources", candidateUris.length);
   performanceStats.count("completion.candidateItems", items.length);
   return items;
 };
@@ -1690,29 +1761,56 @@ const getNavigationMatches = (
   }
 
   performanceStats.count("navigation.lookupCacheMisses");
-  const visibleUris = getFunctionSearchUris(uri);
-  let functionMatch: PawnFunction | undefined;
-  let definitionMatch: PawnDefinition | undefined;
-  let visitedFiles = 0;
+  let scopeIndex = navigationSearchScopeCache.get(uri);
+  if (scopeIndex) {
+    touchSearchScopeCache(navigationSearchScopeCache, uri, scopeIndex);
+    performanceStats.count("navigation.scopeIndexCacheHits");
+  } else {
+    performanceStats.count("navigation.scopeIndexCacheMisses");
+    const visibleUris = getFunctionSearchUris(uri);
+    const functions = new Map<string, string>();
+    const definitions = new Map<string, string>();
+    let estimatedWeight = 128;
 
-  // Functions take precedence over #defines across the complete search scope.
-  // Keep the first #define as a fallback, but stop as soon as a function is found.
-  for (const visibleUri of visibleUris) {
-    const sourceIndex = getNavigationSourceIndex(visibleUri);
-    if (!sourceIndex) continue;
-    visitedFiles++;
+    // Preserve configured URI order: the first declaration in scope wins.
+    // Store only URI references here; detailed signatures stay in the bounded
+    // per-file navigation cache and are loaded only for the matching file.
+    for (const visibleUri of visibleUris) {
+      const sourceIndex = getNavigationSourceIndex(visibleUri);
+      if (!sourceIndex) continue;
 
-    if (!functionMatch) {
-      functionMatch = sourceIndex.functions.get(identifier.toLowerCase());
-      if (functionMatch) break;
+      sourceIndex.functions.forEach((_fn, name) => {
+        if (!functions.has(name)) {
+          functions.set(name, visibleUri);
+          estimatedWeight += 64 + name.length * 2 + visibleUri.length * 2;
+        }
+      });
+      sourceIndex.definitions.forEach((_definition, name) => {
+        if (!definitions.has(name)) {
+          definitions.set(name, visibleUri);
+          estimatedWeight += 64 + name.length * 2 + visibleUri.length * 2;
+        }
+      });
     }
 
-    if (!definitionMatch) {
-      definitionMatch = sourceIndex.definitions.get(identifier);
+    performanceStats.count("navigation.scopeIndexFunctions", functions.size);
+    performanceStats.count("navigation.scopeIndexDefinitions", definitions.size);
+    scopeIndex = { functions, definitions, estimatedWeight };
+    if (estimatedWeight <= MAX_NAVIGATION_SEARCH_SCOPE_WEIGHT) {
+      touchSearchScopeCache(navigationSearchScopeCache, uri, scopeIndex);
+    } else {
+      performanceStats.count("navigation.scopeIndexOversized");
     }
   }
 
-  performanceStats.count("navigation.lookupFilesVisited", visitedFiles);
+  const functionUri = scopeIndex.functions.get(identifier.toLowerCase());
+  const definitionUri = scopeIndex.definitions.get(identifier);
+  const functionMatch = functionUri
+    ? getNavigationSourceIndex(functionUri)?.functions.get(identifier.toLowerCase())
+    : undefined;
+  const definitionMatch = definitionUri
+    ? getNavigationSourceIndex(definitionUri)?.definitions.get(identifier)
+    : undefined;
   const result = functionMatch || definitionMatch
     ? { function: functionMatch, definition: definitionMatch }
     : null;
