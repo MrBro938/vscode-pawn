@@ -356,14 +356,14 @@ const setFunctionSearchScope = (scope?: string) => {
   if (nextScope === configuredFunctionSearchScope) return;
 
   configuredFunctionSearchScope = nextScope;
-  navigationLookupCache.clear();
+  invalidateSearchScopeCaches();
 };
 
 const rebuildIncludeGraph = () => performanceStats.measure(
   "include.graphRebuild",
   () => {
     semanticTokensGraphGeneration++;
-    navigationLookupCache.clear();
+    invalidateSearchScopeCaches();
     includeGraph = buildPawnIncludeGraph(
       indexedPawnFiles,
       indexedPawnIncludes,
@@ -431,13 +431,13 @@ const indexPawnFile = (
 
     if (textChanged) {
       bumpSemanticTokensFileVersion(uri);
-      navigationLookupCache.clear();
+      invalidateSearchScopeCaches();
       navigationSourceCache.delete(uri);
       completionSourceCache.delete(uri);
       indexedSymbolTexts.delete(uri);
       analysisCache.delete(uri);
     } else if (!wasIndexed) {
-      navigationLookupCache.clear();
+      invalidateSearchScopeCaches();
     }
 
     indexedPawnFiles.set(uri, filePath);
@@ -478,7 +478,7 @@ const indexPawnFile = (
           includePathIndex, configuredIncludeDirectories, indexedPawnPathIndex
         );
         semanticTokensGraphGeneration++;
-        navigationLookupCache.clear();
+        invalidateSearchScopeCaches();
       }
     }
 
@@ -501,7 +501,7 @@ const unindexPawnFile = (uri: string, rebuildGraph = true) => {
   sourceTextCache.delete(uri);
   completionSourceCache.delete(uri);
   navigationSourceCache.delete(uri);
-  navigationLookupCache.clear();
+  invalidateSearchScopeCaches();
   pawnColorDefineFileCache.delete(uri);
   indexedSymbolTexts.delete(uri);
   analysisCache.delete(uri);
@@ -779,7 +779,7 @@ documents.onDidClose((event) => {
   }
   completionSourceCache.delete(event.document.uri);
   navigationSourceCache.delete(event.document.uri);
-  navigationLookupCache.clear();
+  invalidateSearchScopeCaches();
   sourceTextCache.delete(event.document.uri);
   pawnColorDefineFileCache.delete(event.document.uri);
 });
@@ -856,7 +856,7 @@ connection.onNotification(
           });
           if (changedIncludeSources.size > 0) {
             semanticTokensGraphGeneration++;
-            navigationLookupCache.clear();
+            invalidateSearchScopeCaches();
           }
         }
       }
