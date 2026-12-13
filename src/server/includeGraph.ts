@@ -235,17 +235,17 @@ export const getIncludedFileUris = (
 
 export const buildPawnIncludeGraph = (
   indexedPawnFiles: ReadonlyMap<string, string>,
-  indexedPawnTexts: ReadonlyMap<string, string>,
+  indexedPawnIncludes: ReadonlyMap<string, readonly PawnIncludeDirective[]>,
   includePathIndex: ReadonlyMap<string, ReadonlySet<string>>,
   includeDirectories: readonly string[] = []
 ): PawnIncludeGraph => {
   const graph: PawnIncludeGraph = new Map();
   const directPathIndex = buildPawnPathIndex(indexedPawnFiles);
 
-  indexedPawnTexts.forEach((text, uri) => {
+  indexedPawnIncludes.forEach((directives, uri) => {
     const targets = new Set<string>();
 
-    extractPawnIncludes(text).forEach((directive) => {
+    directives.forEach((directive) => {
       resolveIncludeUris(
         uri,
         directive.path,
@@ -277,21 +277,21 @@ export const updatePawnIncludeGraph = (
   graph: PawnIncludeGraph,
   sourceUri: string,
   indexedPawnFiles: ReadonlyMap<string, string>,
-  indexedPawnTexts: ReadonlyMap<string, string>,
+  indexedPawnIncludes: ReadonlyMap<string, readonly PawnIncludeDirective[]>,
   includePathIndex: ReadonlyMap<string, ReadonlySet<string>>,
   includeDirectories: readonly string[] = [],
   directPathIndex?: ReadonlyMap<string, string>
 ): PawnIncludeGraph => {
   const updated = new Map(graph);
-  const text = indexedPawnTexts.get(sourceUri);
-  if (text === undefined || !indexedPawnFiles.has(sourceUri)) {
+  const directives = indexedPawnIncludes.get(sourceUri);
+  if (directives === undefined || !indexedPawnFiles.has(sourceUri)) {
     updated.delete(sourceUri);
     return updated;
   }
 
   const pathIndex = directPathIndex || buildPawnPathIndex(indexedPawnFiles);
   const targets = new Set<string>();
-  extractPawnIncludes(text).forEach((directive) => {
+  directives.forEach((directive) => {
     resolveIncludeUris(
       sourceUri,
       directive.path,

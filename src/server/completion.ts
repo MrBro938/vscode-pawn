@@ -9,38 +9,95 @@ import { formatPawnCompletionDetail } from "./symbolDisplay";
 export interface PawnCompletionSource {
   uri: string;
   symbols: readonly PawnSymbol[];
-  /** Pre-indexed candidates for one- and two-character completion prefixes. */
-  symbolsByPrefix?: ReadonlyMap<string, readonly PawnSymbol[]>;
+  /** Prefix buckets contain numeric offsets into symbols, not retained symbol references. */
+  symbolsByPrefix?: ReadonlyMap<string, Uint32Array>;
+  /** Approximate retained weight used by the bounded per-file cache. */
+  estimatedWeight: number;
 }
 
 export const createPawnCompletionSource = (
   uri: string,
   symbols: readonly PawnSymbol[]
 ): PawnCompletionSource => {
-  const symbolsByPrefix = new Map<string, PawnSymbol[]>();
-  const add = (prefix: string, symbol: PawnSymbol) => {
-    const matches = symbolsByPrefix.get(prefix);
-    if (matches) matches.push(symbol);
-    else symbolsByPrefix.set(prefix, [symbol]);
-  };
+  // Completion does not need token arrays, declaration parameters or the
+  // original analysis object. Copy only fields used to build completion items.
+  const compactSymbols: PawnSymbol[] = [];
+  let estimatedWeight = 0;
 
   symbols.forEach((symbol) => {
-    const name = symbol.name.toLowerCase();
-    if (name.length === 0) return;
-    add(name.slice(0, 1), symbol);
-    if (name.length >= 2) add(name.slice(0, 2), symbol);
+    const compact: PawnSymbol = {
+      name: symbol.name,
+      kind: symbol.kind,
+      start: symbol.start,
+      end: symbol.end,
+      scopeStart: symbol.scopeStart,
+      scopeEnd: symbol.scopeEnd,
+      isArray: symbol.isArray,
+      tag: symbol.tag,
+      inferredTag: symbol.inferredTag,
+      detail: symbol.detail?.slice(0, 512),
+      macroParameters: symbol.macroParameters?.slice(0, 9),
+      macroPattern: symbol.macroPattern?.slice(0, 256),
+      macroReplacement: symbol.macroReplacement?.slice(0, 512),
+      documentation: symbol.documentation?.slice(0, 1024),
+    };
+    compactSymbols.push(compact);
+    estimatedWeight += 256 +
+      compact.name.length * 2 +
+      (compact.detail?.length || 0) * 2 +
+      (compact.macroPattern?.length || 0) * 2 +
+      (compact.macroReplacement?.length || 0) * 2 +
+      (compact.documentation?.length || 0) * 2 +
+      (compact.macroParameters?.length || 0) * 16;
   });
 
-  return { uri, symbols, symbolsByPrefix };
+  const prefixLists = new Map<string, number[]>();
+  const add = (prefix: string, index: number) => {
+    const matches = prefixLists.get(prefix);
+    if (matches) matches.push(index);
+    else prefixLists.set(prefix, [index]);
+  };
+
+  compactSymbols.forEach((symbol, index) => {
+    const name = symbol.name.toLowerCase();
+    if (!name) return;
+    add(name.slice(0, 1), index);
+    if (name.length >= 2) add(name.slice(0, 2), index);
+  });
+
+  const symbolsByPrefix = new Map<string, Uint32Array>();
+  prefixLists.forEach((indices, prefix) => {
+    symbolsByPrefix.set(prefix, Uint32Array.from(indices));
+    estimatedWeight += 64 + prefix.length * 2 + indices.length * 4;
+  });
+
+  return {
+    uri,
+    symbols: compactSymbols,
+    symbolsByPrefix,
+    estimatedWeight,
+  };
 };
 
-const getPrefixCandidates = (
+const forEachPrefixCandidate = (
   source: PawnCompletionSource,
-  prefix: string
-): readonly PawnSymbol[] => {
-  if (!prefix) return source.symbols;
-  if (!source.symbolsByPrefix) return source.symbols;
-  return source.symbolsByPrefix.get(prefix.slice(0, Math.min(2, prefix.length))) || [];
+  prefix: string,
+  visit: (symbol: PawnSymbol) => void
+): void => {
+  if (!prefix || !source.symbolsByPrefix) {
+    source.symbols.forEach(visit);
+    return;
+  }
+
+  const indices = source.symbolsByPrefix.get(
+    prefix.slice(0, Math.min(2, prefix.length))
+  );
+  if (!indices) return;
+
+  for (const index of indices) {
+    const symbol = source.symbols[index];
+    if (symbol) visit(symbol);
+  }
 };
 
 const localKinds = new Set<PawnSymbolKind>(["local", "parameter"]);
@@ -120,17 +177,14 @@ const pawnKeywords = [
  * closure. Local declarations are offered only after their declaration and
  * while their lexical scope is active. Included files contribute globals only.
  */
-export const buildPawnCompletionItems = (
+export const buildPawnCompletionItemsFromSourceProvider = (
   currentUri: string,
   offset: number,
-  sources: readonly PawnCompletionSource[],
+  sourceUris: Iterable<string>,
+  getSource: (uri: string) => PawnCompletionSource | undefined,
   prefix = ""
 ): CompletionItem[] => {
-  const current = sources.find((source) => source.uri === currentUri);
-  const orderedSources = current
-    ? [current, ...sources.filter((source) => source.uri !== currentUri)]
-    : Array.from(sources);
-
+  const current = getSource(currentUri);
   const items: CompletionItem[] = [];
   const seen = new Set<string>();
   const normalizedPrefix = prefix.toLowerCase();
@@ -144,28 +198,39 @@ export const buildPawnCompletionItems = (
   };
 
   if (current) {
-    const visibleLocals = getPrefixCandidates(current, normalizedPrefix)
-      .filter((symbol) =>
+    const visibleLocals: PawnSymbol[] = [];
+    forEachPrefixCandidate(current, normalizedPrefix, (symbol) => {
+      if (
         localKinds.has(symbol.kind) &&
         symbol.start <= offset &&
         offset >= symbol.scopeStart &&
         offset <= symbol.scopeEnd
-      )
-      // Prefer the innermost active scope, then the latest declaration.
-      .sort((left, right) =>
-        (left.scopeEnd - left.scopeStart) - (right.scopeEnd - right.scopeStart) ||
-        right.start - left.start
-      );
+      ) {
+        visibleLocals.push(symbol);
+      }
+    });
 
+    visibleLocals.sort((left, right) =>
+      (left.scopeEnd - left.scopeStart) - (right.scopeEnd - right.scopeStart) ||
+      right.start - left.start
+    );
     visibleLocals.forEach(add);
   }
 
-  orderedSources.forEach((source) => {
-    getPrefixCandidates(source, normalizedPrefix).forEach((symbol) => {
+  const addGlobals = (source: PawnCompletionSource | undefined) => {
+    if (!source) return;
+    forEachPrefixCandidate(source, normalizedPrefix, (symbol) => {
       if (localKinds.has(symbol.kind)) return;
       add(symbol);
     });
-  });
+  };
+
+  // Keep the active file first, then preserve the configured search order.
+  addGlobals(current);
+  for (const sourceUri of sourceUris) {
+    if (sourceUri === currentUri) continue;
+    addGlobals(getSource(sourceUri));
+  }
 
   pawnKeywords.forEach((keyword) => {
     const key = keyword.toLowerCase();
@@ -181,4 +246,20 @@ export const buildPawnCompletionItems = (
   });
 
   return items;
+};
+
+export const buildPawnCompletionItems = (
+  currentUri: string,
+  offset: number,
+  sources: readonly PawnCompletionSource[],
+  prefix = ""
+): CompletionItem[] => {
+  const byUri = new Map(sources.map((source) => [source.uri, source]));
+  return buildPawnCompletionItemsFromSourceProvider(
+    currentUri,
+    offset,
+    sources.map((source) => source.uri),
+    (uri) => byUri.get(uri),
+    prefix
+  );
 };

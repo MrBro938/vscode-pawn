@@ -62,7 +62,60 @@ export class PawnAnalysisCache<T extends PawnAnalysisCacheValue> {
     keys.forEach((uri) => this.onEvict?.(uri));
   }
   private estimateWeight(analysis: T): number {
-    return Math.max(1, analysis.tokens.length + analysis.symbols.length * 4 + Math.ceil(analysis.text.length / 256));
+    const stringBytes = (value: unknown): number =>
+      typeof value === "string" ? Buffer.byteLength(value, "utf8") : 0;
+
+    const tokenWeight = analysis.tokens.reduce((weight, value) => {
+      const token = value as { value?: string };
+      return weight + 64 + stringBytes(token.value);
+    }, 0);
+    const symbolWeight = analysis.symbols.reduce((weight, value) => {
+      const symbol = value as {
+        name?: string;
+        detail?: string;
+        documentation?: string;
+        macroPattern?: string;
+        macroReplacement?: string;
+        value?: string;
+        tag?: string;
+        inferredTag?: string;
+        macroParameters?: readonly string[];
+        parameters?: readonly {
+          name?: string;
+          tag?: string;
+          detail?: string;
+        }[];
+      };
+      const parameterWeight = (symbol.parameters || []).reduce(
+        (total, parameter) => total + 64 +
+          stringBytes(parameter.name) +
+          stringBytes(parameter.tag) +
+          stringBytes(parameter.detail),
+        0
+      );
+      const macroParameterWeight = (symbol.macroParameters || []).reduce(
+        (total, parameter) => total + 16 + stringBytes(parameter),
+        0
+      );
+      return weight + 192 +
+        stringBytes(symbol.name) +
+        stringBytes(symbol.detail) +
+        stringBytes(symbol.documentation) +
+        stringBytes(symbol.macroPattern) +
+        stringBytes(symbol.macroReplacement) +
+        stringBytes(symbol.value) +
+        stringBytes(symbol.tag) +
+        stringBytes(symbol.inferredTag) +
+        parameterWeight +
+        macroParameterWeight;
+    }, 0);
+
+    // Approximate retained heap bytes, rather than counting a token as one
+    // unit. This is intentionally conservative and is not an exact V8 heap size.
+    return Math.max(
+      1,
+      Buffer.byteLength(analysis.text, "utf8") + tokenWeight + symbolWeight
+    );
   }
   private remove(uri: string): boolean {
     const entry = this.entries.get(uri);

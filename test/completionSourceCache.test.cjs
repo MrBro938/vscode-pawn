@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const {
   CompletionSourcesCache,
+  PawnCompletionSourceCache,
   refreshReadyCompletionSources
 } = require("../out/server/completionSourceCache.js");
 
@@ -61,3 +62,23 @@ assert.equal(cache.delete("main.pwn"), false);
 assert.equal(cache.size, 0);
 
 console.log("Completion source cache tests passed.");
+
+
+const weightedCache = new PawnCompletionSourceCache(3, 10);
+assert.equal(weightedCache.set("main.pwn", 1, { name: "main" }, 4), true);
+assert.equal(weightedCache.set("include.inc", 1, { name: "include" }, 4), true);
+assert.equal(weightedCache.get("main.pwn", 1).name, "main",
+  "weighted cache hits should promote the source");
+assert.equal(weightedCache.set("other.inc", 1, { name: "other" }, 4), true);
+assert.equal(weightedCache.get("include.inc", 1), undefined,
+  "weighted cache should evict the least-recently-used file");
+assert.equal(weightedCache.weight, 8);
+
+assert.equal(weightedCache.get("main.pwn", 2), undefined,
+  "source versions must invalidate stale cached candidates");
+assert.equal(weightedCache.set("too-large.inc", 1, { name: "large" }, 11), false,
+  "a source larger than the total budget must not be retained");
+assert.equal(weightedCache.get("too-large.inc", 1), undefined);
+weightedCache.clear();
+assert.equal(weightedCache.size, 0);
+assert.equal(weightedCache.weight, 0);

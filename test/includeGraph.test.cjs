@@ -85,7 +85,10 @@ assert.deepEqual(
   "only active include directives should be parsed and include delimiters must be preserved"
 );
 
-const graph = buildPawnIncludeGraph(files, texts, pathIndex, ["/workspace"]);
+const includeDirectives = new Map(
+  Array.from(texts, ([uri, text]) => [uri, extractPawnIncludes(text)])
+);
+const graph = buildPawnIncludeGraph(files, includeDirectives, pathIndex, ["/workspace"]);
 const unitA = getCompilationUnitUris(rootA, graph);
 const unitB = getCompilationUnitUris(rootB, graph);
 const includedApiA = getIncludedFileUris(apiA, graph);
@@ -100,13 +103,13 @@ assert.equal(
   "included-file traversal should be cached for repeated requests"
 );
 
-const changedTexts = new Map(texts);
-changedTexts.set(apiA, '#include "../private/side.inc"');
+const changedIncludes = new Map(includeDirectives);
+changedIncludes.set(apiA, extractPawnIncludes('#include "../private/side.inc"'));
 const updatedGraph = updatePawnIncludeGraph(
   graph,
   apiA,
   files,
-  changedTexts,
+  changedIncludes,
   pathIndex,
   ["/workspace"]
 );

@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { analyzePawn } = require("../out/server/analysis.js");
 const {
   buildPawnCompletionItems,
+  buildPawnCompletionItemsFromSourceProvider,
   createPawnCompletionSource,
   getPawnMacroSignature
 } = require("../out/server/completion.js");
@@ -89,6 +90,22 @@ const indexedPrefixedItems = buildPawnCompletionItems(
   cursorOffset,
   indexedCompletionSources,
   "G_IN"
+);
+
+const completionSourcesByUri = new Map(
+  indexedCompletionSources.map((source) => [source.uri, source])
+);
+const streamedPrefixedItems = buildPawnCompletionItemsFromSourceProvider(
+  mainUri,
+  cursorOffset,
+  [mainUri, includeUri, secondIncludeUri],
+  (uri) => completionSourcesByUri.get(uri),
+  "G_IN"
+);
+assert.deepEqual(
+  streamedPrefixedItems.map((item) => item.filterText),
+  indexedPrefixedItems.map((item) => item.filterText),
+  "streamed per-file completion must preserve the same candidate ordering"
 );
 assert.deepEqual(
   indexedPrefixedItems.map((item) => item.filterText),

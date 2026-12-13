@@ -76,3 +76,93 @@ export class CompletionSourcesCache<T> {
     this.entries.clear();
   }
 }
+
+
+interface VersionedEntry<T> {
+  version: number;
+  value: T;
+  weight: number;
+}
+
+/**
+ * Byte/weight-bounded LRU for compact per-file completion symbols.
+ * Unlike a workspace snapshot, each entry owns data for only one source file,
+ * so large include closures cannot pin every parsed AST in memory.
+ */
+export class PawnCompletionSourceCache<T> {
+  private readonly entries = new Map<string, VersionedEntry<T>>();
+  private currentWeight = 0;
+
+  constructor(
+    readonly maxEntries: number,
+    readonly maxWeight: number
+  ) {
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) {
+      throw new RangeError("Completion source cache maxEntries must be positive");
+    }
+    if (!Number.isInteger(maxWeight) || maxWeight < 1) {
+      throw new RangeError("Completion source cache maxWeight must be positive");
+    }
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get weight(): number {
+    return this.currentWeight;
+  }
+
+  get(uri: string, version: number): T | undefined {
+    const entry = this.entries.get(uri);
+    if (!entry) return undefined;
+
+    if (entry.version !== version) {
+      this.delete(uri);
+      return undefined;
+    }
+
+    this.entries.delete(uri);
+    this.entries.set(uri, entry);
+    return entry.value;
+  }
+
+  set(uri: string, version: number, value: T, weight: number): boolean {
+    if (!Number.isFinite(weight) || weight < 0) {
+      throw new RangeError("Completion source weight must be a non-negative number");
+    }
+
+    this.delete(uri);
+    if (weight > this.maxWeight) return false;
+
+    this.entries.set(uri, { version, value, weight });
+    this.currentWeight += weight;
+    this.trim();
+    return this.entries.has(uri);
+  }
+
+  delete(uri: string): boolean {
+    const entry = this.entries.get(uri);
+    if (!entry) return false;
+
+    this.entries.delete(uri);
+    this.currentWeight = Math.max(0, this.currentWeight - entry.weight);
+    return true;
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.currentWeight = 0;
+  }
+
+  private trim(): void {
+    while (
+      this.entries.size > this.maxEntries ||
+      this.currentWeight > this.maxWeight
+    ) {
+      const oldestUri = this.entries.keys().next().value;
+      if (oldestUri === undefined) break;
+      this.delete(oldestUri);
+    }
+  }
+}

@@ -24,81 +24,172 @@ export interface FindFunctionIdentifierResult {
 export let functionTokens: Map<string, PawnFunction> = new Map();
 export const functionTokensByUri: Map<string, Map<string, PawnFunction>> = new Map();
 
-export const parseFunctions = (textDocument: TextDocument) => {
-  const regex = /^(?:(forward|native|stock)\s+)?(\S+)\((.*?)\)/gm;
+export const createPawnFunctionIndex = (
+  textDocument: TextDocument
+): Map<string, PawnFunction> => {
+  const regex = /^(?:(forward|native|stock)\s+)?(\S+)\((.*?)\)/;
   const content = textDocument.getText();
-  const splitContent = content.split("\n");
-  splitContent.forEach((cont: string, index: number) => {
-    var m;
-    do {
-      m = regex.exec(cont);
-      if (m) {
-        let doc: string = "";
-        let endDoc = -1;
-        if (splitContent[index - 1] !== undefined)
-          endDoc = splitContent[index - 1].indexOf("*/");
-        if (endDoc !== -1) {
-          let startDoc = -1;
-          let inNum = index;
-          while (inNum >= 0) {
-            inNum--;
-            if (splitContent[inNum] === undefined) continue;
-            startDoc = splitContent[inNum].indexOf("/*");
-            if (startDoc !== -1) {
-              if (inNum === index) {
-                doc = splitContent[index];
-              } else if (inNum < index) {
-                while (inNum < index) {
-                  doc += splitContent[inNum] + "\n\n";
-                  inNum++;
-                }
-              }
-              break;
-            }
-          }
-        }
-        doc = doc.replace("/*", "").replace("*/", "").trim();
-        const newSnip: CompletionItem = {
-          label: m[2] + "(" + m[3] + ")",
-          kind: CompletionItemKind.Function,
-          insertText: m[2] + "(" + m[3] + ")",
-          documentation: doc,
-        };
-        const definitionName = m[2].slice(m[2].lastIndexOf(":") + 1);
-        const definitionStart = m.input.indexOf(definitionName);
-        const newDef: Definition = Location.create(textDocument.uri, {
-          start: { line: index, character: definitionStart },
-          end: { line: index, character: definitionStart + definitionName.length },
-        });
-        let params: ParameterInformation[] = [];
-        if (m[3].trim().length > 0) {
-          params = m[3].split(",").map((value) => ({ label: value.trim() }));
-        } else {
-          params = [];
-        }
-        const pwnFun: PawnFunction = {
+  const documentFunctions = new Map<string, PawnFunction>();
+  let lineStart = 0;
+  let lineNumber = 0;
+
+  while (lineStart <= content.length) {
+    const lineEndIndex = content.indexOf("\n", lineStart);
+    const lineEnd = lineEndIndex === -1 ? content.length : lineEndIndex;
+    const line = content.slice(lineStart, lineEnd).replace(/\r$/, "");
+    const match = regex.exec(line);
+
+    if (match) {
+      const qualifiedName = match[2];
+      const definitionName = qualifiedName.slice(qualifiedName.lastIndexOf(":") + 1);
+      const documentation = findFunctionDocumentation(content, lineStart) || "";
+      const completion: CompletionItem = {
+        label: qualifiedName + "(" + match[3] + ")",
+        kind: CompletionItemKind.Function,
+        insertText: qualifiedName + "(" + match[3] + ")",
+        documentation: documentation.slice(0, 2048),
+      };
+      const definitionStart = line.indexOf(definitionName);
+      const definition: Definition = Location.create(textDocument.uri, {
+        start: { line: lineNumber, character: definitionStart },
+        end: { line: lineNumber, character: definitionStart + definitionName.length },
+      });
+      const params: ParameterInformation[] = match[3].trim().length > 0
+        ? match[3].split(",").map((value) => ({ label: value.trim() }))
+        : [];
+      const pwnFun: PawnFunction = {
+        uri: textDocument.uri,
+        definition,
+        completion,
+        params,
+      };
+
+      // Preserve the original case-sensitive Map semantics: same-case
+      // declarations overwrite the value without changing insertion order.
+      const indexPos = qualifiedName.indexOf(":");
+      const mapName = indexPos !== -1
+        ? qualifiedName.slice(indexPos + 1)
+        : qualifiedName;
+      documentFunctions.set(mapName, pwnFun);
+    }
+
+    if (lineEndIndex === -1) break;
+    lineStart = lineEndIndex + 1;
+    lineNumber++;
+  }
+
+  return documentFunctions;
+};
+
+export const parseFunctions = (textDocument: TextDocument) => {
+  const documentFunctions = createPawnFunctionIndex(textDocument);
+  if (documentFunctions.size === 0) return;
+
+  functionTokensByUri.set(textDocument.uri, documentFunctions);
+  documentFunctions.forEach((value, key) => {
+    if (functionTokens.get(key) === undefined) functionTokens.set(key, value);
+  });
+};
+
+/**
+ * Extract the immediately preceding block comment using the same adjacency
+ * rule as the legacy parser, without retaining documentation for other files.
+ */
+const findFunctionDocumentation = (
+  content: string,
+  lineStart: number
+): string | undefined => {
+  if (lineStart <= 0) return undefined;
+
+  const previousLineStart = content.lastIndexOf("\n", lineStart - 2) + 1;
+  const previousLine = content.slice(previousLineStart, lineStart - 1)
+    .replace(/\r$/, "");
+  if (!previousLine.includes("*/")) return undefined;
+
+  let currentLineEnd = lineStart - 1;
+  let openingStart = -1;
+  while (currentLineEnd >= 0) {
+    const currentLineStart = content.lastIndexOf("\n", currentLineEnd - 1) + 1;
+    const currentLine = content.slice(currentLineStart, currentLineEnd)
+      .replace(/\r$/, "");
+    const openingIndex = currentLine.indexOf("/*");
+    if (openingIndex >= 0) {
+      openingStart = currentLineStart + openingIndex;
+      break;
+    }
+    if (currentLineStart === 0) break;
+    currentLineEnd = currentLineStart - 1;
+  }
+
+  if (openingStart < 0) return undefined;
+  return content.slice(openingStart, lineStart)
+    .replace("/*", "")
+    .replace("*/", "")
+    .trim() || undefined;
+};
+
+/**
+ * Find one function declaration without materializing an index for the entire file.
+ * Used by cross-file navigation so a search can stop at the first matching file.
+ *
+ * When a file has both a forward prototype and a later implementation, retain
+ * the last declaration, matching the old per-file Map overwrite behavior.
+ */
+export const findPawnFunctionByName = (
+  textDocument: TextDocument,
+  identifier: string
+): PawnFunction | undefined => {
+  const targetName = identifier.toLowerCase();
+  const content = textDocument.getText();
+  const regex = /^(?:(forward|native|stock)\s+)?(\S+)\((.*?)\)/;
+  let lineStart = 0;
+  let lineNumber = 0;
+  let found: PawnFunction | undefined;
+  let winningCaseName: string | undefined;
+
+  while (lineStart <= content.length) {
+    const lineEndIndex = content.indexOf("\n", lineStart);
+    const lineEnd = lineEndIndex === -1 ? content.length : lineEndIndex;
+    const line = content.slice(lineStart, lineEnd).replace(/\r$/, "");
+    const match = regex.exec(line);
+
+    if (match) {
+      const qualifiedName = match[2];
+      const definitionName = qualifiedName.slice(qualifiedName.lastIndexOf(":") + 1);
+      if (definitionName.toLowerCase() === targetName) {
+        if (winningCaseName === undefined) winningCaseName = definitionName;
+        if (definitionName === winningCaseName) {
+        const nameCharacter = line.indexOf(definitionName);
+        const parameterText = match[3];
+        const params: ParameterInformation[] = parameterText.trim().length > 0
+          ? parameterText.split(",").map((value) => ({ label: value.trim() }))
+          : [];
+        const documentation = findFunctionDocumentation(content, lineStart);
+
+        found = {
           uri: textDocument.uri,
-          definition: newDef,
-          completion: newSnip,
+          completion: {
+            label: qualifiedName + "(" + parameterText + ")",
+            kind: CompletionItemKind.Function,
+            insertText: qualifiedName + "(" + parameterText + ")",
+            documentation: documentation?.slice(0, 2048),
+          },
+          definition: Location.create(textDocument.uri, {
+            start: { line: lineNumber, character: nameCharacter },
+            end: { line: lineNumber, character: nameCharacter + definitionName.length },
+          }),
           params,
         };
-        const indexPos = m[2].indexOf(":");
-        if (indexPos !== -1) {
-          const resOut = /:(.*)/gm.exec(m[2]);
-          if (resOut) m[2] = resOut[1];
         }
-        let documentFunctions = functionTokensByUri.get(textDocument.uri);
-        if (!documentFunctions) {
-          documentFunctions = new Map<string, PawnFunction>();
-          functionTokensByUri.set(textDocument.uri, documentFunctions);
-        }
-        documentFunctions.set(m[2], pwnFun);
-
-        const findSnip = functionTokens.get(m[2]);
-        if (findSnip === undefined) functionTokens.set(m[2], pwnFun);
       }
-    } while (m);
-  });
+    }
+
+    if (lineEndIndex === -1) break;
+    lineStart = lineEndIndex + 1;
+    lineNumber++;
+  }
+
+  return found;
 };
 
 export const findFunctionIdentifier = (

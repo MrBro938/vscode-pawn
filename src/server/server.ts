@@ -26,36 +26,31 @@ import {
 import { TextDocument } from "vscode-languageserver-textdocument";
 import * as fs from "fs";
 import * as path from "path";
+import { createHash } from "crypto";
 import { fileURLToPath, pathToFileURL } from "url";
 
 import { positionToIndex, findIdentifierAtCursor } from "./util";
 import {
-  parseFunctions,
-  functionTokens,
-  functionTokensByUri,
   findFunctionIdentifier,
   PawnFunction,
 } from "./function";
 import {
-  buildPawnCompletionItems,
+  buildPawnCompletionItemsFromSourceProvider,
   createPawnCompletionSource,
   getPawnMacroSignature,
   PawnCompletionSource,
 } from "./completion";
-import {
-  CompletionSourcesCache,
-  refreshReadyCompletionSources,
-} from "./completionSourceCache";
+import { PawnCompletionSourceCache } from "./completionSourceCache";
 import {
   formatPawnFunctionSignature,
   formatPawnSymbolHover,
   getPawnSignatureParameters,
 } from "./symbolDisplay";
-import { definitionTokens, parseDefinitions, PawnDefinition } from "./definition";
+import { PawnDefinition } from "./definition";
 import {
-  buildPawnFunctionSearchIndex,
-  FunctionSearchIndexCache,
-} from "./functionSearchIndex";
+  createPawnNavigationSourceIndex,
+  PawnNavigationSourceCache,
+} from "./navigationIndex";
 import { isPawnFunctionInvocation, tokenizePawn } from "./symbols";
 import {
   analyzePawn,
@@ -68,6 +63,7 @@ import {
 import {
   buildPawnIncludeGraph,
   PawnIncludeGraph,
+  PawnIncludeDirective,
   resolveIncludeUris,
   getIncludedFileUris,
   extractPawnIncludes,
@@ -80,6 +76,7 @@ import {
 import { resolveIncludeConfiguration } from "./includeConfig";
 import { PerformanceMonitor } from "../performance";
 import { PawnAnalysisCache } from "./analysisCache";
+import { SourceTextCache } from "./sourceTextCache";
 import {
   appendCrashLog,
   createRuntimeSnapshot,
@@ -129,12 +126,18 @@ const writeServerRuntimeSnapshot = () => {
       shutdownRequestedByClient: serverExitRequested,
       openDocumentCount: documents.all().length,
       indexedPawnFileCount: indexedPawnFiles.size,
-      indexedPawnTextCount: indexedPawnTexts.size,
-      indexedNavigationFileCount: indexedNavigationSymbols.size,
+      indexedPawnIncludeCount: indexedPawnIncludes.size,
+      indexedPawnFingerprintCount: indexedPawnFingerprints.size,
+      sourceTextCacheEntries: sourceTextCache.size,
+      sourceTextCacheBytes: sourceTextCache.bytes,
       analysisCacheEntries: analysisCache.size,
       analysisCacheEstimatedWeight: analysisCache.weight,
       analysisCacheWeightLimit: analysisCache.maxWeight,
-      completionSourceSnapshots: completionSourcesCache.size,
+      completionSourceCacheEntries: completionSourceCache.size,
+      completionSourceCacheEstimatedWeight: completionSourceCache.weight,
+      navigationLookupCacheEntries: navigationLookupCache.size,
+      navigationSourceCacheEntries: navigationSourceCache.size,
+      navigationSourceCacheEstimatedWeight: navigationSourceCache.weight,
       semanticTokenRangeEntries: semanticTokensCache.size,
       semanticTokenContexts: semanticTokensContextCache.size,
       semanticTokenProjectIndexes: semanticTokensProjectSymbolsCache.size,
@@ -170,41 +173,30 @@ connection.onRequest("pawn/performanceStats", () => performanceStats.snapshot())
 const PARSE_DEBOUNCE_MS = 150;
 const pendingParses = new Map<string, ReturnType<typeof setTimeout>>();
 const indexedSymbolTexts = new Set<string>();
-const indexedNavigationSymbols = new Set<string>();
 const analysisCache = new PawnAnalysisCache<PawnAnalysis>(
-  350_000,
+  128 * 1024 * 1024,
   96,
   (uri) => {
-    // Drop only the heavyweight AST marker. Function and #define navigation
-    // indexes are intentionally kept because they are much smaller.
     indexedSymbolTexts.delete(uri);
   }
 );
 
-interface CompletionSourcesSnapshot {
-  sources: PawnCompletionSource[];
-  sourceIndexByUri: Map<string, number>;
-  staleUris: Set<string>;
-  includeFiles: number;
-  sourceSymbols: number;
+const sourceTextCache = new SourceTextCache(32 * 1024 * 1024, 2048);
+const completionSourceCache = new PawnCompletionSourceCache<PawnCompletionSource>(
+  2048,
+  24 * 1024 * 1024
+);
+
+interface PawnNavigationMatches {
+  function?: PawnFunction;
+  definition?: PawnDefinition;
 }
-
-// Completion source analyses change only when source text, the indexed file
-// set, include graph or search scope changes. A lazy analysis cache miss in an
-// unrelated file must not invalidate these prepared sources.
-const completionSourcesCache = new CompletionSourcesCache<CompletionSourcesSnapshot>(8);
-const invalidateCompletionSources = () => completionSourcesCache.clear();
-
-// Ordinary source edits only stale the corresponding analysis in snapshots.
-// Include-graph and file-set changes still clear the complete cache.
-const markCompletionSourceStale = (uri: string) => {
-  completionSourcesCache.forEachValue((snapshot) => {
-    if (snapshot.sourceIndexByUri.has(uri)) snapshot.staleUris.add(uri);
-  });
-};
-const functionSearchIndexCache =
-  new FunctionSearchIndexCache<PawnFunction, PawnDefinition>(8);
-const invalidateFunctionSearchIndexes = () => functionSearchIndexCache.clear();
+const navigationLookupCache = new Map<string, PawnNavigationMatches | null>();
+const MAX_NAVIGATION_LOOKUP_CACHE_ENTRIES = 512;
+const navigationSourceCache = new PawnNavigationSourceCache(
+  512,
+  16 * 1024 * 1024
+);
 let semanticTokensRefreshSupported = false;
 
 interface SemanticTokensProjectSymbols extends SemanticTokensDependencySnapshot {
@@ -239,8 +231,7 @@ const getCachedAnalysis = (uri: string): PawnAnalysis | undefined =>
   analysisCache.get(uri, getSemanticTokensFileVersion(uri));
 
 const cacheAnalysis = (uri: string, analysis: PawnAnalysis): void => {
-  const pinnedUris = new Set(documents.all().map((document) => document.uri));
-  analysisCache.set(uri, getSemanticTokensFileVersion(uri), analysis, pinnedUris);
+  analysisCache.set(uri, getSemanticTokensFileVersion(uri), analysis);
 };
 
 const touchSemanticTokensProjectSymbols = (
@@ -299,7 +290,8 @@ const MAX_SEMANTIC_TOKEN_PROJECT_INDEXES = 4;
 // Workspace include index. Each path suffix points to all matching files,
 // allowing includes to resolve independently of the including file's directory.
 const indexedPawnFiles = new Map<string, string>();
-const indexedPawnTexts = new Map<string, string>();
+const indexedPawnIncludes = new Map<string, PawnIncludeDirective[]>();
+const indexedPawnFingerprints = new Map<string, string>();
 const includePathIndex = new Map<string, Set<string>>();
 const indexedPawnPathIndex = new Map<string, string>();
 const configuredIncludeFileUris = new Set<string>();
@@ -318,19 +310,17 @@ const setFunctionSearchScope = (scope?: string) => {
   if (nextScope === configuredFunctionSearchScope) return;
 
   configuredFunctionSearchScope = nextScope;
-  invalidateCompletionSources();
-  invalidateFunctionSearchIndexes();
+  navigationLookupCache.clear();
 };
 
 const rebuildIncludeGraph = () => performanceStats.measure(
   "include.graphRebuild",
   () => {
     semanticTokensGraphGeneration++;
-    invalidateCompletionSources();
-    invalidateFunctionSearchIndexes();
+    navigationLookupCache.clear();
     includeGraph = buildPawnIncludeGraph(
       indexedPawnFiles,
-      indexedPawnTexts,
+      indexedPawnIncludes,
       includePathIndex,
       configuredIncludeDirectories
     );
@@ -343,46 +333,74 @@ const normalizeIndexPath = (value: string) => {
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 };
 
-const indexPawnFile = (uri: string, text?: string, rebuildGraph = true) => {
-  if (!uri.startsWith("file:")) return;
+const sameIncludeDirectives = (
+  left: readonly PawnIncludeDirective[] | undefined,
+  right: readonly PawnIncludeDirective[]
+): boolean => {
+  if (!left || left.length !== right.length) return false;
+  return left.every((directive, index) =>
+    directive.path === right[index].path && directive.mode === right[index].mode
+  );
+};
+
+interface PawnFileIndexChange {
+  wasIndexed: boolean;
+  textChanged: boolean;
+  includeDirectivesChanged: boolean;
+}
+
+const indexPawnFile = (
+  uri: string,
+  text?: string,
+  rebuildGraph = true
+): PawnFileIndexChange => {
+  const wasIndexed = indexedPawnFiles.has(uri);
+  const unchanged: PawnFileIndexChange = {
+    wasIndexed,
+    textChanged: false,
+    includeDirectivesChanged: false,
+  };
+  if (!uri.startsWith("file:")) return unchanged;
 
   try {
     const filePath = path.resolve(fileURLToPath(uri));
-    const wasIndexed = indexedPawnFiles.has(uri);
-    const previousText = indexedPawnTexts.get(uri);
-    const textChanged = text !== undefined && previousText !== text;
-    const includeGraphChanged = text !== undefined && textChanged && (
-      previousText === undefined ||
-      JSON.stringify(extractPawnIncludes(previousText)) !==
-        JSON.stringify(extractPawnIncludes(text))
-    );
+    let textChanged = false;
+    let includeDirectivesChanged = false;
+
+    if (text !== undefined) {
+      const fingerprint = createHash("sha1").update(text, "utf8").digest("hex");
+      const previousFingerprint = indexedPawnFingerprints.get(uri);
+      textChanged = previousFingerprint !== fingerprint;
+
+      const directives = extractPawnIncludes(text);
+      const previousDirectives = indexedPawnIncludes.get(uri);
+      includeDirectivesChanged = !sameIncludeDirectives(previousDirectives, directives);
+
+      indexedPawnFingerprints.set(uri, fingerprint);
+      indexedPawnIncludes.set(uri, directives);
+
+      if (documents.get(uri)) sourceTextCache.delete(uri);
+      else sourceTextCache.set(uri, text);
+    }
 
     if (textChanged) {
       bumpSemanticTokensFileVersion(uri);
-      markCompletionSourceStale(uri);
-      const invalidatedFunctionIndexes =
-        functionSearchIndexCache.markSourceStale(uri);
-      if (invalidatedFunctionIndexes > 0) {
-        performanceStats.count(
-          "hover.functionIndexInvalidations",
-          invalidatedFunctionIndexes
-        );
-      }
-      if (includeGraphChanged) invalidateCompletionSources();
+      navigationLookupCache.clear();
+      navigationSourceCache.delete(uri);
+      completionSourceCache.delete(uri);
       indexedSymbolTexts.delete(uri);
       analysisCache.delete(uri);
-      removeDocumentSymbols(uri);
+    } else if (!wasIndexed) {
+      navigationLookupCache.clear();
     }
 
     indexedPawnFiles.set(uri, filePath);
     indexedPawnPathIndex.set(normalizePawnPath(filePath), uri);
-    if (text !== undefined) indexedPawnTexts.set(uri, text);
 
     const parts = filePath.split(path.sep);
     for (let index = 0; index < parts.length; index++) {
       const suffix = parts.slice(index).join(path.sep);
       if (!suffix) continue;
-
       const key = normalizeIndexPath(suffix);
       let matches = includePathIndex.get(key);
       if (!matches) {
@@ -408,21 +426,19 @@ const indexPawnFile = (uri: string, text?: string, rebuildGraph = true) => {
     if (rebuildGraph) {
       if (!wasIndexed) {
         rebuildIncludeGraph();
-      } else if (includeGraphChanged) {
+      } else if (includeDirectivesChanged) {
         includeGraph = updatePawnIncludeGraph(
-          includeGraph,
-          uri,
-          indexedPawnFiles,
-          indexedPawnTexts,
-          includePathIndex,
-          configuredIncludeDirectories,
-          indexedPawnPathIndex
+          includeGraph, uri, indexedPawnFiles, indexedPawnIncludes,
+          includePathIndex, configuredIncludeDirectories, indexedPawnPathIndex
         );
         semanticTokensGraphGeneration++;
+        navigationLookupCache.clear();
       }
     }
+
+    return { wasIndexed, textChanged, includeDirectivesChanged };
   } catch {
-    // Ignore malformed or unsupported URIs.
+    return unchanged;
   }
 };
 
@@ -431,17 +447,19 @@ const unindexPawnFile = (uri: string, rebuildGraph = true) => {
   if (!filePath) return;
 
   bumpSemanticTokensFileVersion(uri);
-  invalidateCompletionSources();
   indexedPawnFiles.delete(uri);
   indexedPawnPathIndex.delete(normalizePawnPath(filePath));
   configuredIncludeFileUris.delete(uri);
-  indexedPawnTexts.delete(uri);
+  indexedPawnIncludes.delete(uri);
+  indexedPawnFingerprints.delete(uri);
+  sourceTextCache.delete(uri);
+  completionSourceCache.delete(uri);
+  navigationSourceCache.delete(uri);
+  navigationLookupCache.clear();
   pawnColorDefineFileCache.delete(uri);
   indexedSymbolTexts.delete(uri);
   analysisCache.delete(uri);
-  indexedSymbolTexts.delete(uri);
   semanticTokensFileVersions.delete(uri);
-  removeDocumentSymbols(uri);
   const parts = filePath.split(path.sep);
 
   for (let index = 0; index < parts.length; index++) {
@@ -537,7 +555,6 @@ const reloadConfiguredIncludes = () => performanceStats.measure(
 
     unindexPawnFile(uri, false);
     analysisCache.delete(uri);
-    removeDocumentSymbols(uri);
   });
   configuredIncludeFileUris.clear();
 
@@ -595,16 +612,6 @@ connection.onInitialize((params) => {
   };
 });
 
-const removeDocumentSymbols = (uri: string) => {
-  functionTokens.forEach((value, key) => {
-    if (value.uri === uri) functionTokens.delete(key);
-  });
-  functionTokensByUri.delete(uri);
-  definitionTokens.delete(uri);
-  indexedNavigationSymbols.delete(uri);
-  indexedSymbolTexts.delete(uri);
-};
-
 const analyzePawnMeasured = (uri: string, text: string): PawnAnalysis => {
   const startedAt = performanceStats.isEnabled ? performance.now() : 0;
   const analysis = performanceStats.measure("analysis.parse", () => {
@@ -652,27 +659,9 @@ const analyzePawnMeasured = (uri: string, text: string): PawnAnalysis => {
   return analysis;
 };
 
-const ensureNavigationSymbolsIndexed = (uri: string) => {
-  const text = getDocumentText(uri);
-  if (text === undefined || indexedNavigationSymbols.has(uri)) return;
-
-  const document = documents.get(uri) ||
-    TextDocument.create(uri, "pawn", 1, text);
-  performanceStats.measure(
-    "navigation.parseDefinitions",
-    () => parseDefinitions(document)
-  );
-  performanceStats.measure(
-    "navigation.parseFunctions",
-    () => parseFunctions(document)
-  );
-  indexedNavigationSymbols.add(uri);
-};
-
 const collectSymbols = (textDocument: TextDocument) => {
   performanceStats.measure("analysis.collectSymbols", () => {
     const text = textDocument.getText();
-    ensureNavigationSymbolsIndexed(textDocument.uri);
     const cachedAnalysis = getCachedAnalysis(textDocument.uri);
     const analysis = cachedAnalysis?.text === text
       ? cachedAnalysis
@@ -742,7 +731,11 @@ documents.onDidClose((event) => {
   for (const key of semanticTokensCache.keys()) {
     if (key.startsWith(`${event.document.uri}:`)) semanticTokensCache.delete(key);
   }
-  completionSourcesCache.delete(event.document.uri);
+  completionSourceCache.delete(event.document.uri);
+  navigationSourceCache.delete(event.document.uri);
+  navigationLookupCache.clear();
+  sourceTextCache.delete(event.document.uri);
+  pawnColorDefineFileCache.delete(event.document.uri);
 });
 
 const getIndexedUrisUnderPath = (uri: string): string[] => {
@@ -788,24 +781,14 @@ connection.onNotification(
     });
 
     params.files?.forEach((file) => {
-      const wasIndexed = indexedPawnFiles.has(file.uri);
-      const previousText = indexedPawnTexts.get(file.uri);
-      const textChanged = previousText !== file.text;
-      const includeDirectivesChanged = previousText !== undefined &&
-        JSON.stringify(extractPawnIncludes(previousText)) !==
-          JSON.stringify(extractPawnIncludes(file.text));
+      const change = indexPawnFile(file.uri, file.text, false);
 
-      indexPawnFile(file.uri, file.text, false);
-
-      if (!wasIndexed) {
-        // A newly created include can satisfy previously unresolved directives.
+      if (!change.wasIndexed) {
         needsFullGraphRebuild = true;
         hasIndexChanges = true;
-      } else if (textChanged) {
+      } else if (change.textChanged) {
         hasIndexChanges = true;
-        if (includeDirectivesChanged || previousText === undefined) {
-          changedIncludeSources.add(file.uri);
-        }
+        if (change.includeDirectivesChanged) changedIncludeSources.add(file.uri);
       }
     });
 
@@ -819,7 +802,7 @@ connection.onNotification(
               includeGraph,
               uri,
               indexedPawnFiles,
-              indexedPawnTexts,
+              indexedPawnIncludes,
               includePathIndex,
               configuredIncludeDirectories,
               indexedPawnPathIndex
@@ -827,7 +810,7 @@ connection.onNotification(
           });
           if (changedIncludeSources.size > 0) {
             semanticTokensGraphGeneration++;
-            invalidateFunctionSearchIndexes();
+            navigationLookupCache.clear();
           }
         }
       }
@@ -955,112 +938,53 @@ connection.onDocumentSymbol((params) => {
   return document ? getDocumentSymbols(document) : [];
 });
 
-const getCompletionSources = (uri: string): CompletionSourcesSnapshot => {
-  const cached = completionSourcesCache.getOrCreate(uri, () => {
-    const visibleUris = getFunctionSearchUris(uri);
-    const sources: PawnCompletionSource[] = [];
-    const sourceIndexByUri = new Map<string, number>();
-    let sourceSymbols = 0;
-
-    performanceStats.measure("completion.sourcePreparation", () => {
-      visibleUris.forEach((visibleUri) => {
-        performanceStats.count("completion.filesVisited");
-        const text = getDocumentText(visibleUri);
-        const analysisEntry = getCachedAnalysis(visibleUri);
-        if (!analysisEntry || analysisEntry.text !== text) {
-          performanceStats.count("completion.filesParsedOnDemand");
-        }
-
-        const analysis = performanceStats.measure(
-          "completion.getAnalysis",
-          () => getAnalysis(visibleUri)
-        );
-        if (analysis) {
-          sourceIndexByUri.set(visibleUri, sources.length);
-          sources.push(createPawnCompletionSource(visibleUri, analysis.symbols));
-          sourceSymbols += analysis.symbols.length;
-        }
-      });
-    });
-
-    return {
-      sources,
-      sourceIndexByUri,
-      staleUris: new Set<string>(),
-      includeFiles: visibleUris.size,
-      sourceSymbols,
-    };
-  });
-
-  const snapshot = cached.value;
-  if (cached.cacheHit) {
-    performanceStats.count("completion.sourceCacheHits");
-
-    if (snapshot.staleUris.size > 0) {
-      const deferred = performanceStats.measure("completion.sourceRefresh", () =>
-        refreshReadyCompletionSources(
-          snapshot.staleUris,
-          (staleUri) => {
-            const text = getDocumentText(staleUri);
-            const cachedAnalysis = getCachedAnalysis(staleUri);
-            // A current cached analysis is always safe to apply. Otherwise,
-            // wait for the document's debounced background parse rather than
-            // forcing a 500ms+ full-file parse in the completion request.
-            return cachedAnalysis?.text === text || !pendingParses.has(staleUri);
-          },
-          (staleUri) => {
-            const sourceIndex = snapshot.sourceIndexByUri.get(staleUri);
-            if (sourceIndex === undefined) return;
-
-            const previous = snapshot.sources[sourceIndex];
-            const text = getDocumentText(staleUri);
-            const cachedAnalysis = getCachedAnalysis(staleUri);
-            let analysis: PawnAnalysis | undefined;
-            if (cachedAnalysis && cachedAnalysis.text === text) {
-              analysis = cachedAnalysis;
-            }
-
-            if (!analysis) {
-              if (text === undefined) return;
-              performanceStats.count("completion.filesParsedOnDemand");
-              analysis = performanceStats.measure(
-                "completion.getAnalysis",
-                () => getAnalysis(staleUri)
-              );
-            }
-            if (!analysis) return;
-
-            snapshot.sourceSymbols += analysis.symbols.length - previous.symbols.length;
-            snapshot.sources[sourceIndex] = createPawnCompletionSource(staleUri, analysis.symbols);
-            performanceStats.count("completion.sourceCacheRefreshedFiles");
-          }
-        )
-      );
-      if (deferred > 0) {
-        performanceStats.count("completion.sourceRefreshDeferred", deferred);
-      }
-    }
-  } else {
-    performanceStats.count("completion.sourceCacheMisses");
-  }
-
-  return snapshot;
-};
-
 const buildCompletionItems = (
   uri: string,
   offset: number,
   prefix: string
 ): CompletionItem[] => {
-  const prepared = getCompletionSources(uri);
-  performanceStats.count("completion.includeFiles", prepared.includeFiles);
-  performanceStats.count("completion.sourceSymbols", prepared.sourceSymbols);
+  const visibleUris = getFunctionSearchUris(uri);
+  let sourceSymbols = 0;
 
+  const getSource = (visibleUri: string): PawnCompletionSource | undefined => {
+    performanceStats.count("completion.filesVisited");
+    const version = getSemanticTokensFileVersion(visibleUri);
+    let source = completionSourceCache.get(visibleUri, version);
+
+    if (source) {
+      performanceStats.count("completion.sourceCacheHits");
+    } else {
+      performanceStats.count("completion.sourceCacheMisses");
+      const analysis = performanceStats.measure(
+        "completion.getAnalysis",
+        () => getAnalysis(visibleUri)
+      );
+      if (!analysis) return undefined;
+
+      source = createPawnCompletionSource(visibleUri, analysis.symbols);
+      completionSourceCache.set(visibleUri, version, source, source.estimatedWeight);
+    }
+
+    sourceSymbols += source.symbols.length;
+    return source;
+  };
+
+  performanceStats.count("completion.includeFiles", visibleUris.size);
   const items = performanceStats.measure(
     "completion.buildItems",
-    () => buildPawnCompletionItems(uri, offset, prepared.sources, prefix)
+    () => buildPawnCompletionItemsFromSourceProvider(
+      uri,
+      offset,
+      visibleUris,
+      getSource,
+      prefix
+    )
   );
-  performanceStats.count("completion.sources", prepared.sources.length);
+
+  performanceStats.count("completion.sourceSymbols", sourceSymbols);
+  performanceStats.count("completion.sourceCacheEntries", completionSourceCache.size);
+  performanceStats.count("completion.sourceCacheWeight", completionSourceCache.weight);
+  performanceStats.count("completion.sources", visibleUris.size);
   performanceStats.count("completion.candidateItems", items.length);
   return items;
 };
@@ -1096,7 +1020,22 @@ const pawnKeywords = new Set([
 
 const getDocumentText = (uri: string): string | undefined => {
   const openDocument = documents.get(uri);
-  return openDocument ? openDocument.getText() : indexedPawnTexts.get(uri);
+  if (openDocument) return openDocument.getText();
+
+  const cachedText = sourceTextCache.get(uri);
+  if (cachedText !== undefined) return cachedText;
+
+  const filePath = indexedPawnFiles.get(uri);
+  if (!filePath) return undefined;
+
+  try {
+    const text = fs.readFileSync(filePath, "utf8");
+    sourceTextCache.set(uri, text);
+    return text;
+  } catch {
+    sourceTextCache.delete(uri);
+    return undefined;
+  }
 };
 
 const getAnalysis = (uri: string): PawnAnalysis | undefined => {
@@ -1465,7 +1404,7 @@ connection.languages.semanticTokens.onRange((params) =>
   const analysis = getAnalysis(document.uri);
   if (!analysis) return { data: [] };
 
-  const cacheKey = `${document.uri}:${rangeStart}:${rangeEnd}`;
+  const cacheKey = uri + "\0" + identifier;
   const cachedTokens = semanticTokensCache.get(cacheKey);
   if (
     cachedTokens &&
@@ -1695,50 +1634,94 @@ connection.onHover((params: TextDocumentPositionParams): Hover | undefined =>
   })
 );
 
-const getFunctionSearchIndex = (uri: string) => {
-  const cached = functionSearchIndexCache.get(uri);
+const getNavigationSourceIndex = (
+  uri: string
+): ReturnType<typeof createPawnNavigationSourceIndex> | undefined => {
+  const version = getSemanticTokensFileVersion(uri);
+  const cached = navigationSourceCache.get(uri, version);
   if (cached) {
-    performanceStats.count("hover.functionIndexCacheHits");
+    performanceStats.count("navigation.sourceCacheHits");
     return cached;
   }
 
-  performanceStats.count("hover.functionIndexCacheMisses");
-  const visibleUris = Array.from(getFunctionSearchUris(uri));
-  performanceStats.count("hover.functionFilesVisited", visibleUris.length);
+  performanceStats.count("navigation.sourceCacheMisses");
+  const text = getDocumentText(uri);
+  if (text === undefined) return undefined;
 
-  visibleUris.forEach((visibleUri) => {
-    performanceStats.measure(
-      "navigation.ensureSymbols",
-      () => ensureNavigationSymbolsIndexed(visibleUri)
-    );
-  });
-
-  const index = buildPawnFunctionSearchIndex(
-    visibleUris,
-    (visibleUri) => functionTokensByUri.get(visibleUri)?.entries(),
-    (visibleUri) => definitionTokens.get(visibleUri),
-    (definition) => definition.completion.label
+  const document = documents.get(uri) ||
+    TextDocument.create(uri, "pawn", 1, text);
+  const index = performanceStats.measure(
+    "navigation.indexFile",
+    () => createPawnNavigationSourceIndex(document)
   );
-
-  performanceStats.count("hover.functionIndexFunctions", index.functions.size);
-  performanceStats.count("hover.functionIndexDefinitions", index.definitions.size);
-  if (functionSearchIndexCache.set(uri, index)) {
-    performanceStats.count("hover.functionIndexCacheEvictions");
-  }
+  navigationSourceCache.set(uri, version, index);
+  performanceStats.count("navigation.sourceCacheEntries", navigationSourceCache.size);
+  performanceStats.count("navigation.sourceCacheWeight", navigationSourceCache.weight);
   return index;
+};
+
+const getNavigationMatches = (
+  uri: string,
+  identifier: string
+): PawnNavigationMatches => {
+  if (!identifier) return {};
+
+  const cacheKey = uri + "\0" + identifier;
+  if (navigationLookupCache.has(cacheKey)) {
+    const cached = navigationLookupCache.get(cacheKey);
+    navigationLookupCache.delete(cacheKey);
+    navigationLookupCache.set(cacheKey, cached || null);
+    performanceStats.count("navigation.lookupCacheHits");
+    return cached || {};
+  }
+
+  performanceStats.count("navigation.lookupCacheMisses");
+  const visibleUris = getFunctionSearchUris(uri);
+  let functionMatch: PawnFunction | undefined;
+  let definitionMatch: PawnDefinition | undefined;
+  let visitedFiles = 0;
+
+  // Functions take precedence over #defines across the complete search scope.
+  // Keep the first #define as a fallback, but stop as soon as a function is found.
+  for (const visibleUri of visibleUris) {
+    const sourceIndex = getNavigationSourceIndex(visibleUri);
+    if (!sourceIndex) continue;
+    visitedFiles++;
+
+    if (!functionMatch) {
+      functionMatch = sourceIndex.functions.get(identifier.toLowerCase());
+      if (functionMatch) break;
+    }
+
+    if (!definitionMatch) {
+      definitionMatch = sourceIndex.definitions.get(identifier);
+    }
+  }
+
+  performanceStats.count("navigation.lookupFilesVisited", visitedFiles);
+  const result = functionMatch || definitionMatch
+    ? { function: functionMatch, definition: definitionMatch }
+    : null;
+
+  navigationLookupCache.set(cacheKey, result);
+  while (navigationLookupCache.size > MAX_NAVIGATION_LOOKUP_CACHE_ENTRIES) {
+    const oldestKey = navigationLookupCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    navigationLookupCache.delete(oldestKey);
+  }
+
+  return result || {};
 };
 
 const getFunctionInSearchScope = (
   uri: string,
   identifier: string
-): PawnFunction | undefined =>
-  getFunctionSearchIndex(uri).functions.get(identifier.toLowerCase());
+): PawnFunction | undefined => getNavigationMatches(uri, identifier).function;
 
 const getDefinitionInSearchScope = (
   uri: string,
   identifier: string
-): PawnDefinition | undefined =>
-  getFunctionSearchIndex(uri).definitions.get(identifier);
+): PawnDefinition | undefined => getNavigationMatches(uri, identifier).definition;
 
 const doHover = (
   document: TextDocument,
