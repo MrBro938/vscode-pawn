@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { analyzePawn } = require("../out/server/analysis.js");
 const {
   buildPawnCompletionItems,
+  createPawnCompletionSource,
   getPawnMacroSignature
 } = require("../out/server/completion.js");
 const { findFunctionIdentifier } = require("../out/server/function.js");
@@ -77,6 +78,26 @@ assert.ok(
 assert.ok(
   prefixedItems.some((item) => item.filterText === "g_IncludeTotal"),
   "prefix filtering should preserve matching symbols from included files"
+);
+const indexedCompletionSources = [
+  createPawnCompletionSource(mainUri, mainAnalysis.symbols),
+  createPawnCompletionSource(includeUri, includeAnalysis.symbols),
+  createPawnCompletionSource(secondIncludeUri, secondIncludeAnalysis.symbols)
+];
+const indexedPrefixedItems = buildPawnCompletionItems(
+  mainUri,
+  cursorOffset,
+  indexedCompletionSources,
+  "G_IN"
+);
+assert.deepEqual(
+  indexedPrefixedItems.map((item) => item.filterText),
+  prefixedItems.map((item) => item.filterText),
+  "prefix-indexed completion should return the same candidates as a full scan"
+);
+assert.ok(
+  indexedCompletionSources[1].symbolsByPrefix.has("g_"),
+  "completion sources should pre-index two-character prefixes"
 );
 assert.ok(
   !prefixedItems.some((item) => item.filterText === "IncludedFunction"),

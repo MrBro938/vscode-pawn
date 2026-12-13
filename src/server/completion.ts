@@ -9,7 +9,39 @@ import { formatPawnCompletionDetail } from "./symbolDisplay";
 export interface PawnCompletionSource {
   uri: string;
   symbols: readonly PawnSymbol[];
+  /** Pre-indexed candidates for one- and two-character completion prefixes. */
+  symbolsByPrefix?: ReadonlyMap<string, readonly PawnSymbol[]>;
 }
+
+export const createPawnCompletionSource = (
+  uri: string,
+  symbols: readonly PawnSymbol[]
+): PawnCompletionSource => {
+  const symbolsByPrefix = new Map<string, PawnSymbol[]>();
+  const add = (prefix: string, symbol: PawnSymbol) => {
+    const matches = symbolsByPrefix.get(prefix);
+    if (matches) matches.push(symbol);
+    else symbolsByPrefix.set(prefix, [symbol]);
+  };
+
+  symbols.forEach((symbol) => {
+    const name = symbol.name.toLowerCase();
+    if (name.length === 0) return;
+    add(name.slice(0, 1), symbol);
+    if (name.length >= 2) add(name.slice(0, 2), symbol);
+  });
+
+  return { uri, symbols, symbolsByPrefix };
+};
+
+const getPrefixCandidates = (
+  source: PawnCompletionSource,
+  prefix: string
+): readonly PawnSymbol[] => {
+  if (!prefix) return source.symbols;
+  if (!source.symbolsByPrefix) return source.symbols;
+  return source.symbolsByPrefix.get(prefix.slice(0, Math.min(2, prefix.length))) || [];
+};
 
 const localKinds = new Set<PawnSymbolKind>(["local", "parameter"]);
 
@@ -112,7 +144,7 @@ export const buildPawnCompletionItems = (
   };
 
   if (current) {
-    const visibleLocals = current.symbols
+    const visibleLocals = getPrefixCandidates(current, normalizedPrefix)
       .filter((symbol) =>
         localKinds.has(symbol.kind) &&
         symbol.start <= offset &&
@@ -128,8 +160,8 @@ export const buildPawnCompletionItems = (
     visibleLocals.forEach(add);
   }
 
-  orderedSources.forEach(({ symbols }) => {
-    symbols.forEach((symbol) => {
+  orderedSources.forEach((source) => {
+    getPrefixCandidates(source, normalizedPrefix).forEach((symbol) => {
       if (localKinds.has(symbol.kind)) return;
       add(symbol);
     });

@@ -38,6 +38,7 @@ import {
 } from "./function";
 import {
   buildPawnCompletionItems,
+  createPawnCompletionSource,
   getPawnMacroSignature,
   PawnCompletionSource,
 } from "./completion";
@@ -129,6 +130,7 @@ const writeServerRuntimeSnapshot = () => {
       openDocumentCount: documents.all().length,
       indexedPawnFileCount: indexedPawnFiles.size,
       indexedPawnTextCount: indexedPawnTexts.size,
+      indexedNavigationFileCount: indexedNavigationSymbols.size,
       analysisCacheEntries: analysisCache.size,
       analysisCacheEstimatedWeight: analysisCache.weight,
       analysisCacheWeightLimit: analysisCache.maxWeight,
@@ -168,12 +170,14 @@ connection.onRequest("pawn/performanceStats", () => performanceStats.snapshot())
 const PARSE_DEBOUNCE_MS = 150;
 const pendingParses = new Map<string, ReturnType<typeof setTimeout>>();
 const indexedSymbolTexts = new Set<string>();
+const indexedNavigationSymbols = new Set<string>();
 const analysisCache = new PawnAnalysisCache<PawnAnalysis>(
   350_000,
   96,
   (uri) => {
+    // Drop only the heavyweight AST marker. Function and #define navigation
+    // indexes are intentionally kept because they are much smaller.
     indexedSymbolTexts.delete(uri);
-    removeDocumentSymbols(uri);
   }
 );
 
@@ -188,7 +192,7 @@ interface CompletionSourcesSnapshot {
 // Completion source analyses change only when source text, the indexed file
 // set, include graph or search scope changes. A lazy analysis cache miss in an
 // unrelated file must not invalidate these prepared sources.
-const completionSourcesCache = new CompletionSourcesCache<CompletionSourcesSnapshot>(4);
+const completionSourcesCache = new CompletionSourcesCache<CompletionSourcesSnapshot>(8);
 const invalidateCompletionSources = () => completionSourcesCache.clear();
 
 // Ordinary source edits only stale the corresponding analysis in snapshots.
@@ -199,7 +203,7 @@ const markCompletionSourceStale = (uri: string) => {
   });
 };
 const functionSearchIndexCache =
-  new FunctionSearchIndexCache<PawnFunction, PawnDefinition>(4);
+  new FunctionSearchIndexCache<PawnFunction, PawnDefinition>(8);
 const invalidateFunctionSearchIndexes = () => functionSearchIndexCache.clear();
 let semanticTokensRefreshSupported = false;
 
@@ -597,6 +601,8 @@ const removeDocumentSymbols = (uri: string) => {
   });
   functionTokensByUri.delete(uri);
   definitionTokens.delete(uri);
+  indexedNavigationSymbols.delete(uri);
+  indexedSymbolTexts.delete(uri);
 };
 
 const analyzePawnMeasured = (uri: string, text: string): PawnAnalysis => {
@@ -646,12 +652,27 @@ const analyzePawnMeasured = (uri: string, text: string): PawnAnalysis => {
   return analysis;
 };
 
+const ensureNavigationSymbolsIndexed = (uri: string) => {
+  const text = getDocumentText(uri);
+  if (text === undefined || indexedNavigationSymbols.has(uri)) return;
+
+  const document = documents.get(uri) ||
+    TextDocument.create(uri, "pawn", 1, text);
+  performanceStats.measure(
+    "navigation.parseDefinitions",
+    () => parseDefinitions(document)
+  );
+  performanceStats.measure(
+    "navigation.parseFunctions",
+    () => parseFunctions(document)
+  );
+  indexedNavigationSymbols.add(uri);
+};
+
 const collectSymbols = (textDocument: TextDocument) => {
   performanceStats.measure("analysis.collectSymbols", () => {
     const text = textDocument.getText();
-    removeDocumentSymbols(textDocument.uri);
-    performanceStats.measure("analysis.parseDefinitions", () => parseDefinitions(textDocument));
-    performanceStats.measure("analysis.parseFunctions", () => parseFunctions(textDocument));
+    ensureNavigationSymbolsIndexed(textDocument.uri);
     const cachedAnalysis = getCachedAnalysis(textDocument.uri);
     const analysis = cachedAnalysis?.text === text
       ? cachedAnalysis
@@ -956,7 +977,7 @@ const getCompletionSources = (uri: string): CompletionSourcesSnapshot => {
         );
         if (analysis) {
           sourceIndexByUri.set(visibleUri, sources.length);
-          sources.push({ uri: visibleUri, symbols: analysis.symbols });
+          sources.push(createPawnCompletionSource(visibleUri, analysis.symbols));
           sourceSymbols += analysis.symbols.length;
         }
       });
@@ -1010,7 +1031,7 @@ const getCompletionSources = (uri: string): CompletionSourcesSnapshot => {
             if (!analysis) return;
 
             snapshot.sourceSymbols += analysis.symbols.length - previous.symbols.length;
-            snapshot.sources[sourceIndex] = { uri: staleUri, symbols: analysis.symbols };
+            snapshot.sources[sourceIndex] = createPawnCompletionSource(staleUri, analysis.symbols);
             performanceStats.count("completion.sourceCacheRefreshedFiles");
           }
         )
@@ -1687,8 +1708,8 @@ const getFunctionSearchIndex = (uri: string) => {
 
   visibleUris.forEach((visibleUri) => {
     performanceStats.measure(
-      "hover.functionEnsureSymbols",
-      () => ensureSymbolsIndexed(visibleUri)
+      "navigation.ensureSymbols",
+      () => ensureNavigationSymbolsIndexed(visibleUri)
     );
   });
 
@@ -1974,12 +1995,59 @@ const resolveIncludeDefinition = (
   }
 };
 
+const resolveIndexedFunctionDefinition = (
+  document: TextDocument,
+  position: Position
+) => {
+  const analysis = getAnalysis(document.uri);
+  if (!analysis) return undefined;
+
+  const offset = document.offsetAt(position);
+  const token = analysis.tokens.find((candidate) =>
+    candidate.kind === "identifier" &&
+    offset >= candidate.start &&
+    offset <= candidate.end
+  );
+  if (!token) return undefined;
+
+  // Preserve local-variable and declaration precedence from resolvePawnSymbol.
+  const localShadow = analysis.symbols.some((symbol) =>
+    (symbol.kind === "local" || symbol.kind === "parameter") &&
+    symbol.name === token.value &&
+    offset >= symbol.scopeStart &&
+    offset <= symbol.scopeEnd &&
+    symbol.start <= offset
+  );
+  if (localShadow) return undefined;
+
+  const declarationAtCursor = analysis.symbols.some((symbol) =>
+    symbol.name === token.value &&
+    symbol.start <= offset &&
+    offset <= symbol.end
+  );
+  if (declarationAtCursor) return undefined;
+
+  const nextToken = analysis.tokens.find((candidate) =>
+    candidate.start >= token.end && candidate.kind !== "comment"
+  );
+  if (nextToken?.value !== "(") return undefined;
+
+  const functionSymbol = getFunctionInSearchScope(document.uri, token.value);
+  if (functionSymbol) return functionSymbol.definition;
+
+  const definition = getDefinitionInSearchScope(document.uri, token.value);
+  return definition?.definition;
+};
+
 connection.onDefinition((params: DefinitionParams) => {
   const doc = documents.get(params.textDocument.uri);
   if (!doc) return undefined;
 
   const includeDefinition = resolveIncludeDefinition(doc, params.position);
   if (includeDefinition) return includeDefinition;
+
+  const indexedFunctionDefinition = resolveIndexedFunctionDefinition(doc, params.position);
+  if (indexedFunctionDefinition) return indexedFunctionDefinition;
 
   const resolved = resolveSymbolAt(doc.uri, doc, params.position);
   if (resolved) {

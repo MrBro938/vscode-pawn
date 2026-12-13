@@ -64,9 +64,11 @@ export const parseFunctions = (textDocument: TextDocument) => {
           insertText: m[2] + "(" + m[3] + ")",
           documentation: doc,
         };
+        const definitionName = m[2].slice(m[2].lastIndexOf(":") + 1);
+        const definitionStart = m.input.indexOf(definitionName);
         const newDef: Definition = Location.create(textDocument.uri, {
-          start: { line: index, character: m.input.indexOf(m[2]) },
-          end: { line: index, character: m.input.indexOf(m[2]) + m[2].length },
+          start: { line: index, character: definitionStart },
+          end: { line: index, character: definitionStart + definitionName.length },
         });
         let params: ParameterInformation[] = [];
         if (m[3].trim().length > 0) {
