@@ -191,9 +191,12 @@ const analysisCache = new PawnAnalysisCache<PawnAnalysis>(
 );
 
 const sourceTextCache = new SourceTextCache(32 * 1024 * 1024, 2048);
+// Completion sources contain compact symbol data (not AST/token streams).
+// A larger bounded budget prevents repeated analysis when a workspace has
+// more indexed files than can fit in the previous 24 MB cache.
 const completionSourceCache = new PawnCompletionSourceCache<PawnCompletionSource>(
   2048,
-  24 * 1024 * 1024
+  48 * 1024 * 1024
 );
 
 interface PawnNavigationMatches {
@@ -202,9 +205,11 @@ interface PawnNavigationMatches {
 }
 const navigationLookupCache = new Map<string, PawnNavigationMatches | null>();
 const MAX_NAVIGATION_LOOKUP_CACHE_ENTRIES = 512;
+// Keep enough compact indexes for large Pawn workspaces. The byte limit remains
+// explicit so this does not turn into an unbounded per-file cache.
 const navigationSourceCache = new PawnNavigationSourceCache(
-  512,
-  16 * 1024 * 1024
+  2048,
+  64 * 1024 * 1024
 );
 let semanticTokensRefreshSupported = false;
 
