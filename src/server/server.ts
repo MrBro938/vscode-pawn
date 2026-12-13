@@ -1768,6 +1768,7 @@ const getNavigationMatches = (
   } else {
     performanceStats.count("navigation.scopeIndexCacheMisses");
     const visibleUris = getFunctionSearchUris(uri);
+    performanceStats.count("navigation.scopeIndexFilesVisited", visibleUris.size);
     const functions = new Map<string, string>();
     const definitions = new Map<string, string>();
     let estimatedWeight = 128;
@@ -1808,7 +1809,7 @@ const getNavigationMatches = (
   const functionMatch = functionUri
     ? getNavigationSourceIndex(functionUri)?.functions.get(identifier.toLowerCase())
     : undefined;
-  const definitionMatch = definitionUri
+  const definitionMatch = !functionMatch && definitionUri
     ? getNavigationSourceIndex(definitionUri)?.definitions.get(identifier)
     : undefined;
   const result = functionMatch || definitionMatch
