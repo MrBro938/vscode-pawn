@@ -1404,7 +1404,7 @@ connection.languages.semanticTokens.onRange((params) =>
   const analysis = getAnalysis(document.uri);
   if (!analysis) return { data: [] };
 
-  const cacheKey = uri + "\0" + identifier;
+  const cacheKey = `${document.uri}:${rangeStart}:${rangeEnd}`;
   const cachedTokens = semanticTokensCache.get(cacheKey);
   if (
     cachedTokens &&

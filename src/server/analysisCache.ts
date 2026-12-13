@@ -65,11 +65,11 @@ export class PawnAnalysisCache<T extends PawnAnalysisCacheValue> {
     const stringBytes = (value: unknown): number =>
       typeof value === "string" ? Buffer.byteLength(value, "utf8") : 0;
 
-    const tokenWeight = analysis.tokens.reduce((weight, value) => {
+    const tokenWeight = analysis.tokens.reduce<number>((weight, value) => {
       const token = value as { value?: string };
       return weight + 64 + stringBytes(token.value);
     }, 0);
-    const symbolWeight = analysis.symbols.reduce((weight, value) => {
+    const symbolWeight = analysis.symbols.reduce<number>((weight, value) => {
       const symbol = value as {
         name?: string;
         detail?: string;
