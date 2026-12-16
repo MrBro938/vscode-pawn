@@ -58,6 +58,7 @@ import {
   PawnAnalysis,
   PawnAnalysisProfiler,
   PawnSymbol,
+  findPawnTokenAtOffset,
   resolvePawnSymbol,
 } from "./analysis";
 import {
@@ -1297,16 +1298,33 @@ const getWorkspaceAnalyses = (sourceUri?: string): WorkspacePawnAnalysis[] => {
 const resolveSymbolAt = (
   uri: string,
   document: TextDocument,
-  position: Position
+  position: Position,
+  currentFileOnly = false
 ): { symbol: PawnSymbol; symbolUri: string; workspace: WorkspacePawnAnalysis[] } | undefined => {
   const currentAnalysis = getAnalysis(uri);
   if (!currentAnalysis) return undefined;
+
+  const offset = document.offsetAt(position);
+  if (currentFileOnly) {
+    const currentSymbol = resolvePawnSymbol(
+      currentAnalysis,
+      uri,
+      offset,
+      [currentAnalysis]
+    );
+    if (!currentSymbol) return undefined;
+    return {
+      symbol: currentSymbol,
+      symbolUri: uri,
+      workspace: [{ uri, analysis: currentAnalysis }],
+    };
+  }
 
   const workspace = getWorkspaceAnalyses(uri);
   const symbol = resolvePawnSymbol(
     currentAnalysis,
     uri,
-    document.offsetAt(position),
+    offset,
     workspace.map((entry) => entry.analysis)
   );
   if (!symbol) return undefined;
@@ -2095,37 +2113,42 @@ const resolveIndexedFunctionDefinition = (
   document: TextDocument,
   position: Position
 ) => {
-  const analysis = getAnalysis(document.uri);
+  // This is a hot path. Do not trigger a complete parse just to discover
+  // whether the clicked identifier is a function call. Document changes are
+  // parsed in the background; when the current analysis is not ready, the
+  // regular definition resolver below remains the correctness fallback.
+  const analysis = getCachedAnalysis(document.uri);
   if (!analysis) return undefined;
 
   const offset = document.offsetAt(position);
-  const token = analysis.tokens.find((candidate) =>
-    candidate.kind === "identifier" &&
-    offset >= candidate.start &&
-    offset <= candidate.end
-  );
-  if (!token) return undefined;
+  const tokenMatch = findPawnTokenAtOffset(analysis.tokens, offset);
+  const token = tokenMatch?.token;
+  if (!token || token.kind !== "identifier") return undefined;
 
-  // Preserve local-variable and declaration precedence from resolvePawnSymbol.
-  const localShadow = analysis.symbols.some((symbol) =>
+  const sameNameSymbols = analysis.symbolsByName?.get(token.value) ||
+    analysis.symbols.filter((symbol) => symbol.name === token.value);
+
+  // Preserve local-variable and declaration precedence without scanning every
+  // symbol in a large source file.
+  const localShadow = sameNameSymbols.some((symbol) =>
     (symbol.kind === "local" || symbol.kind === "parameter") &&
-    symbol.name === token.value &&
     offset >= symbol.scopeStart &&
     offset <= symbol.scopeEnd &&
     symbol.start <= offset
   );
   if (localShadow) return undefined;
 
-  const declarationAtCursor = analysis.symbols.some((symbol) =>
-    symbol.name === token.value &&
-    symbol.start <= offset &&
-    offset <= symbol.end
+  const declarationAtCursor = sameNameSymbols.some((symbol) =>
+    symbol.start <= offset && offset <= symbol.end
   );
   if (declarationAtCursor) return undefined;
 
-  const nextToken = analysis.tokens.find((candidate) =>
-    candidate.start >= token.end && candidate.kind !== "comment"
-  );
+  let nextTokenIndex = (tokenMatch?.index ?? -1) + 1;
+  while (
+    nextTokenIndex < analysis.tokens.length &&
+    analysis.tokens[nextTokenIndex].kind === "comment"
+  ) nextTokenIndex++;
+  const nextToken = analysis.tokens[nextTokenIndex];
   if (nextToken?.value !== "(") return undefined;
 
   const functionSymbol = getFunctionInSearchScope(document.uri, token.value);
@@ -2145,7 +2168,22 @@ connection.onDefinition((params: DefinitionParams) => {
   const indexedFunctionDefinition = resolveIndexedFunctionDefinition(doc, params.position);
   if (indexedFunctionDefinition) return indexedFunctionDefinition;
 
-  const resolved = resolveSymbolAt(doc.uri, doc, params.position);
+  const currentFileResolved = performanceStats.measure(
+    "definition.currentFileResolve",
+    () => resolveSymbolAt(doc.uri, doc, params.position, true)
+  );
+  if (currentFileResolved) {
+    const targetDocument = documents.get(doc.uri) || doc;
+    return Location.create(doc.uri, {
+      start: targetDocument.positionAt(currentFileResolved.symbol.start),
+      end: targetDocument.positionAt(currentFileResolved.symbol.end),
+    });
+  }
+
+  const resolved = performanceStats.measure(
+    "definition.workspaceResolve",
+    () => resolveSymbolAt(doc.uri, doc, params.position)
+  );
   if (resolved) {
     const targetAnalysis = resolved.workspace.find(
       (entry) => entry.uri === resolved.symbolUri

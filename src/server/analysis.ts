@@ -48,6 +48,8 @@ export interface PawnAnalysis {
   text: string;
   tokens: PawnToken[];
   symbols: PawnSymbol[];
+  /** Case-sensitive symbol buckets used by navigation and semantic resolution. */
+  symbolsByName?: ReadonlyMap<string, readonly PawnSymbol[]>;
 }
 
 export interface PawnAnalysisProfiler {
@@ -865,10 +867,68 @@ export const analyzePawn = (
   profiler?.count("inferencePasses", inferencePasses);
   profiler?.count("symbols", symbols.length);
 
-  return { text, tokens, symbols };
+  return {
+    text,
+    tokens,
+    symbols,
+    symbolsByName: buildPawnSymbolLookup(symbols),
+  };
 };
 
 type PawnSymbolIndex = ReadonlyMap<string, readonly PawnSymbol[]>;
+
+const buildPawnSymbolLookup = (
+  symbols: readonly PawnSymbol[]
+): ReadonlyMap<string, readonly PawnSymbol[]> => {
+  const index = new Map<string, PawnSymbol[]>();
+  for (const symbol of symbols) {
+    const matches = index.get(symbol.name);
+    if (matches) matches.push(symbol);
+    else index.set(symbol.name, [symbol]);
+  }
+  return index;
+};
+
+/** Binary-search the sorted token stream for the token containing an offset. */
+export const findPawnTokenAtOffset = (
+  tokens: readonly PawnToken[],
+  offset: number
+): { token: PawnToken; index: number } | undefined => {
+  let low = 0;
+  let high = tokens.length - 1;
+
+  while (low <= high) {
+    const middle = (low + high) >>> 1;
+    const token = tokens[middle];
+
+    if (offset < token.start) {
+      high = middle - 1;
+    } else if (offset > token.end) {
+      low = middle + 1;
+    } else {
+      return { token, index: middle };
+    }
+  }
+
+  return undefined;
+};
+
+/** Return the next non-comment token without rescanning the file. */
+const findNextSignificantToken = (
+  tokens: readonly PawnToken[],
+  startIndex: number
+): PawnToken | undefined => {
+  for (let index = startIndex; index < tokens.length; index++) {
+    if (tokens[index].kind !== "comment") return tokens[index];
+  }
+  return undefined;
+};
+
+const getSymbolsNamed = (
+  analysis: PawnAnalysis,
+  name: string
+): readonly PawnSymbol[] => analysis.symbolsByName?.get(name) ||
+  analysis.symbols.filter((symbol) => symbol.name === name);
 
 const buildPawnSymbolIndex = (symbols: readonly PawnSymbol[]): PawnSymbolIndex => {
   const index = new Map<string, PawnSymbol[]>();
@@ -1035,35 +1095,43 @@ export const resolvePawnSymbol = (
   offset: number,
   workspace: PawnAnalysis[]
 ): PawnSymbol | undefined => {
-  const currentToken = analysis.tokens.find(
-    (token) => token.kind === "identifier" && offset >= token.start && offset <= token.end
-  );
-  if (!currentToken) return undefined;
+  const tokenMatch = findPawnTokenAtOffset(analysis.tokens, offset);
+  const currentToken = tokenMatch?.token;
+  if (!currentToken || currentToken.kind !== "identifier") return undefined;
 
   const name = currentToken.value;
-  const localCandidates = analysis.symbols
-    .filter((symbol) =>
-      (symbol.kind === "local" || symbol.kind === "parameter") &&
-      symbol.name === name &&
-      offset >= symbol.scopeStart &&
-      offset <= symbol.scopeEnd &&
-      symbol.start <= offset
-    )
-    .sort((a, b) => b.start - a.start);
-  if (localCandidates.length > 0) return localCandidates[0];
+  const localCandidates = getSymbolsNamed(analysis, name);
+  let visibleLocal: PawnSymbol | undefined;
 
-  const declaration = analysis.symbols.find(
-    (symbol) => symbol.name === name && symbol.start <= offset && offset <= symbol.end
+  // Pick the innermost/latest visible declaration in one pass. Avoid allocating,
+  // filtering and sorting a temporary array on every ALT+Click request.
+  for (const symbol of localCandidates) {
+    if (
+      (symbol.kind !== "local" && symbol.kind !== "parameter") ||
+      offset < symbol.scopeStart ||
+      offset > symbol.scopeEnd ||
+      symbol.start > offset
+    ) continue;
+
+    if (!visibleLocal || symbol.start > visibleLocal.start) {
+      visibleLocal = symbol;
+    }
+  }
+  if (visibleLocal) return visibleLocal;
+
+  const declaration = localCandidates.find((symbol) =>
+    symbol.start <= offset && offset <= symbol.end
   );
   if (declaration) return declaration;
 
-  const nextToken = analysis.tokens.find((token) =>
-    token.start >= currentToken.end && token.kind !== "comment"
+  const nextToken = findNextSignificantToken(
+    analysis.tokens,
+    tokenMatch.index + 1
   );
   if (nextToken?.value === ":") {
     for (const candidate of workspace) {
-      const typeSymbol = candidate.symbols.find((symbol) =>
-        symbol.kind === "type" && symbol.name === name
+      const typeSymbol = getSymbolsNamed(candidate, name).find(
+        (symbol) => symbol.kind === "type"
       );
       if (typeSymbol) return typeSymbol;
     }
@@ -1074,14 +1142,14 @@ export const resolvePawnSymbol = (
     ? ["function", "macro"]
     : ["macro", "global", "enumMember"];
 
-  const localGlobal = analysis.symbols.find((symbol) =>
-    globalKinds.includes(symbol.kind) && symbol.name === name
+  const localGlobal = localCandidates.find((symbol) =>
+    globalKinds.includes(symbol.kind)
   );
   if (localGlobal) return localGlobal;
 
   for (const candidate of workspace) {
-    const found = candidate.symbols.find((symbol) =>
-      globalKinds.includes(symbol.kind) && symbol.name === name
+    const found = getSymbolsNamed(candidate, name).find((symbol) =>
+      globalKinds.includes(symbol.kind)
     );
     if (found) return found;
   }
