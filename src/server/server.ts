@@ -2158,52 +2158,60 @@ const resolveIndexedFunctionDefinition = (
   return definition?.definition;
 };
 
-connection.onDefinition((params: DefinitionParams) => {
-  const doc = documents.get(params.textDocument.uri);
-  if (!doc) return undefined;
+connection.onDefinition((params: DefinitionParams) =>
+  performanceStats.measure("definition.request", () => {
+    const doc = documents.get(params.textDocument.uri);
+    if (!doc) return undefined;
 
-  const includeDefinition = resolveIncludeDefinition(doc, params.position);
-  if (includeDefinition) return includeDefinition;
+    const includeDefinition = performanceStats.measure(
+      "definition.includeLookup",
+      () => resolveIncludeDefinition(doc, params.position)
+    );
+    if (includeDefinition) return includeDefinition;
 
-  const indexedFunctionDefinition = resolveIndexedFunctionDefinition(doc, params.position);
-  if (indexedFunctionDefinition) return indexedFunctionDefinition;
+    const indexedFunctionDefinition = performanceStats.measure(
+      "definition.indexedFunctionLookup",
+      () => resolveIndexedFunctionDefinition(doc, params.position)
+    );
+    if (indexedFunctionDefinition) return indexedFunctionDefinition;
 
-  const currentFileResolved = performanceStats.measure(
-    "definition.currentFileResolve",
-    () => resolveSymbolAt(doc.uri, doc, params.position, true)
-  );
-  if (currentFileResolved) {
-    const targetDocument = documents.get(doc.uri) || doc;
-    return Location.create(doc.uri, {
-      start: targetDocument.positionAt(currentFileResolved.symbol.start),
-      end: targetDocument.positionAt(currentFileResolved.symbol.end),
-    });
-  }
+    const currentFileResolved = performanceStats.measure(
+      "definition.currentFileResolve",
+      () => resolveSymbolAt(doc.uri, doc, params.position, true)
+    );
+    if (currentFileResolved) {
+      const targetDocument = documents.get(doc.uri) || doc;
+      return Location.create(doc.uri, {
+        start: targetDocument.positionAt(currentFileResolved.symbol.start),
+        end: targetDocument.positionAt(currentFileResolved.symbol.end),
+      });
+    }
 
-  const resolved = performanceStats.measure(
-    "definition.workspaceResolve",
-    () => resolveSymbolAt(doc.uri, doc, params.position)
-  );
-  if (resolved) {
-    const targetAnalysis = resolved.workspace.find(
-      (entry) => entry.uri === resolved.symbolUri
-    )?.analysis;
-    const targetDocument = documents.get(resolved.symbolUri) ||
-      TextDocument.create(
-        resolved.symbolUri,
-        "pawn",
-        1,
-        targetAnalysis?.text || ""
-      );
+    const resolved = performanceStats.measure(
+      "definition.workspaceResolve",
+      () => resolveSymbolAt(doc.uri, doc, params.position)
+    );
+    if (resolved) {
+      const targetAnalysis = resolved.workspace.find(
+        (entry) => entry.uri === resolved.symbolUri
+      )?.analysis;
+      const targetDocument = documents.get(resolved.symbolUri) ||
+        TextDocument.create(
+          resolved.symbolUri,
+          "pawn",
+          1,
+          targetAnalysis?.text || ""
+        );
 
-    return Location.create(resolved.symbolUri, {
-      start: targetDocument.positionAt(resolved.symbol.start),
-      end: targetDocument.positionAt(resolved.symbol.end),
-    });
-  }
+      return Location.create(resolved.symbolUri, {
+        start: targetDocument.positionAt(resolved.symbol.start),
+        end: targetDocument.positionAt(resolved.symbol.end),
+      });
+    }
 
-  return doGoToDef(doc, params.position);
-});
+    return doGoToDef(doc, params.position);
+  })
+);
 
 const doGoToDef = (document: TextDocument, position: Position) => {
   const includeDefinition = resolveIncludeDefinition(document, position);
