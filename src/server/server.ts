@@ -213,25 +213,16 @@ const navigationSourceCache = new PawnNavigationSourceCache(
   64 * 1024 * 1024
 );
 
-interface NavigationSearchScopeIndex {
-  functions: Map<string, string>;
-  definitions: Map<string, string>;
-  estimatedWeight: number;
-}
-
 interface CompletionSearchScopeIndex {
   allUris: string[];
   urisByFirstCharacter: Map<string, string[]>;
 }
 
-const navigationSearchScopeCache = new Map<string, NavigationSearchScopeIndex>();
 const completionSearchScopeCache = new Map<string, CompletionSearchScopeIndex>();
 const MAX_SEARCH_SCOPE_CACHE_ENTRIES = 4;
-const MAX_NAVIGATION_SEARCH_SCOPE_WEIGHT = 16 * 1024 * 1024;
 
 const invalidateSearchScopeCaches = () => {
   navigationLookupCache.clear();
-  navigationSearchScopeCache.clear();
   completionSearchScopeCache.clear();
 };
 
@@ -1841,57 +1832,33 @@ const getNavigationMatches = (
   }
 
   performanceStats.count("navigation.lookupCacheMisses");
-  let scopeIndex = navigationSearchScopeCache.get(uri);
-  if (scopeIndex) {
-    touchSearchScopeCache(navigationSearchScopeCache, uri, scopeIndex);
-    performanceStats.count("navigation.scopeIndexCacheHits");
-  } else {
-    performanceStats.count("navigation.scopeIndexCacheMisses");
-    const visibleUris = getFunctionSearchUris(uri);
-    performanceStats.count("navigation.scopeIndexFilesVisited", visibleUris.size);
-    const functions = new Map<string, string>();
-    const definitions = new Map<string, string>();
-    let estimatedWeight = 128;
+  const normalizedName = identifier.toLowerCase();
+  let functionMatch: PawnFunction | undefined;
+  let definitionMatch: PawnDefinition | undefined;
 
-    // Preserve configured URI order: the first declaration in scope wins.
-    // Store only URI references here; detailed signatures stay in the bounded
-    // per-file navigation cache and are loaded only for the matching file.
-    for (const visibleUri of visibleUris) {
-      const sourceIndex = getNavigationSourceIndex(visibleUri);
-      if (!sourceIndex) continue;
+  // Preserve the previous precedence: any function in the search scope wins
+  // over #define, and the first matching declaration in URI order wins.
+  // Unlike the old aggregate scope index, stop as soon as a function is found.
+  // This avoids building maps for every file on common Hover/definition calls.
+  const visibleUris = getFunctionSearchUris(uri);
+  for (const visibleUri of visibleUris) {
+    performanceStats.count("navigation.scopeIndexFilesVisited");
+    const sourceIndex = getNavigationSourceIndex(visibleUri);
+    if (!sourceIndex) continue;
 
-      sourceIndex.functions.forEach((_fn, name) => {
-        if (!functions.has(name)) {
-          functions.set(name, visibleUri);
-          estimatedWeight += 64 + name.length * 2 + visibleUri.length * 2;
-        }
-      });
-      sourceIndex.definitions.forEach((_definition, name) => {
-        if (!definitions.has(name)) {
-          definitions.set(name, visibleUri);
-          estimatedWeight += 64 + name.length * 2 + visibleUri.length * 2;
-        }
-      });
+    if (!functionMatch) {
+      functionMatch = sourceIndex.functions.get(normalizedName);
+      if (functionMatch) {
+        performanceStats.count("navigation.scopeIndexEarlyExits");
+        break;
+      }
     }
 
-    performanceStats.count("navigation.scopeIndexFunctions", functions.size);
-    performanceStats.count("navigation.scopeIndexDefinitions", definitions.size);
-    scopeIndex = { functions, definitions, estimatedWeight };
-    if (estimatedWeight <= MAX_NAVIGATION_SEARCH_SCOPE_WEIGHT) {
-      touchSearchScopeCache(navigationSearchScopeCache, uri, scopeIndex);
-    } else {
-      performanceStats.count("navigation.scopeIndexOversized");
+    if (!definitionMatch) {
+      definitionMatch = sourceIndex.definitions.get(identifier);
     }
   }
 
-  const functionUri = scopeIndex.functions.get(identifier.toLowerCase());
-  const definitionUri = scopeIndex.definitions.get(identifier);
-  const functionMatch = functionUri
-    ? getNavigationSourceIndex(functionUri)?.functions.get(identifier.toLowerCase())
-    : undefined;
-  const definitionMatch = !functionMatch && definitionUri
-    ? getNavigationSourceIndex(definitionUri)?.definitions.get(identifier)
-    : undefined;
   const result = functionMatch || definitionMatch
     ? { function: functionMatch, definition: definitionMatch }
     : null;
