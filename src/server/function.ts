@@ -24,6 +24,33 @@ export interface FindFunctionIdentifierResult {
 export let functionTokens: Map<string, PawnFunction> = new Map();
 export const functionTokensByUri: Map<string, Map<string, PawnFunction>> = new Map();
 
+/**
+ * Split Pawn parameters on commas outside brace-delimited tag sets.
+ * For example, "{Float, bool, _}:..." is one variadic parameter.
+ */
+const splitPawnParameterList = (parameterText: string): string[] => {
+  const parameters: string[] = [];
+  let braceDepth = 0;
+  let parameterStart = 0;
+
+  for (let index = 0; index < parameterText.length; index++) {
+    const character = parameterText[index];
+    if (character === "{") {
+      braceDepth++;
+    } else if (character === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+    } else if (character === "," && braceDepth === 0) {
+      const parameter = parameterText.slice(parameterStart, index).trim();
+      if (parameter) parameters.push(parameter);
+      parameterStart = index + 1;
+    }
+  }
+
+  const lastParameter = parameterText.slice(parameterStart).trim();
+  if (lastParameter) parameters.push(lastParameter);
+  return parameters;
+};
+
 export const createPawnFunctionIndex = (
   textDocument: TextDocument
 ): Map<string, PawnFunction> => {
@@ -55,7 +82,7 @@ export const createPawnFunctionIndex = (
         end: { line: lineNumber, character: definitionStart + definitionName.length },
       });
       const params: ParameterInformation[] = match[3].trim().length > 0
-        ? match[3].split(",").map((value) => ({ label: value.trim() }))
+        ? splitPawnParameterList(match[3]).map((value) => ({ label: value }))
         : [];
       const pwnFun: PawnFunction = {
         uri: textDocument.uri,
@@ -162,7 +189,7 @@ export const findPawnFunctionByName = (
         const nameCharacter = line.indexOf(definitionName);
         const parameterText = match[3];
         const params: ParameterInformation[] = parameterText.trim().length > 0
-          ? parameterText.split(",").map((value) => ({ label: value.trim() }))
+          ? splitPawnParameterList(parameterText).map((value) => ({ label: value }))
           : [];
         const documentation = findFunctionDocumentation(content, lineStart);
 

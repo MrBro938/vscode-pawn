@@ -1937,9 +1937,22 @@ const doHover = (
         () => getFunctionInSearchScope(document.uri, result.identifier)
       );
       if (snip) {
-        const contents: MarkedString[] = [];
-        if (snip.completion.label !== undefined) contents.push(snip.completion.label);
-        if (snip.completion.documentation !== undefined) {
+        const contents: MarkedString[] = ["**Function**"];
+        if (snip.completion.label !== undefined) {
+          contents.push("`" + snip.completion.label + "`");
+        }
+        if (snip.params?.length) {
+          contents.push(
+            "**Parameters:**\n" +
+            snip.params.map((parameter) => {
+              const label = typeof parameter.label === "string"
+                ? parameter.label
+                : String(parameter.label);
+              return "- " + label;
+            }).join("\n")
+          );
+        }
+        if (snip.completion.documentation) {
           contents.push(String(snip.completion.documentation));
         }
         return { contents };
