@@ -1944,32 +1944,43 @@ const doHover = (
 
   }
 
-  // Resolve functions and macros through the compact navigation index before
-  // attempting cross-file Pawn analysis.
-  const snip = performanceStats.measure(
-    "hover.functionLookup",
-    () => getFunctionInSearchScope(document.uri, result.identifier)
-  );
-  if (snip) {
-    const contents: MarkedString[] = [];
-    if (snip.completion.label !== undefined) contents.push(snip.completion.label);
-    if (snip.completion.documentation !== undefined) {
-      contents.push(String(snip.completion.documentation));
+  // Function calls can use the compact navigation index without parsing
+  // other files. Restrict this fast path to call sites so an external function
+  // cannot shadow a same-named variable in the active compilation scope.
+  if (currentAnalysis && result.identifier) {
+    const tokenMatch = findPawnTokenAtOffset(currentAnalysis.tokens, cursorIndex);
+    let nextTokenIndex = (tokenMatch?.index ?? -1) + 1;
+    while (
+      nextTokenIndex < currentAnalysis.tokens.length &&
+      currentAnalysis.tokens[nextTokenIndex].kind === "comment"
+    ) nextTokenIndex++;
+    if (currentAnalysis.tokens[nextTokenIndex]?.value === "(") {
+      const snip = performanceStats.measure(
+        "hover.functionLookup",
+        () => getFunctionInSearchScope(document.uri, result.identifier)
+      );
+      if (snip) {
+        const contents: MarkedString[] = [];
+        if (snip.completion.label !== undefined) contents.push(snip.completion.label);
+        if (snip.completion.documentation !== undefined) {
+          contents.push(String(snip.completion.documentation));
+        }
+        return { contents };
+      }
     }
-    return { contents };
   }
-
-  const definition = performanceStats.measure(
-    "hover.definitionLookup",
-    () => getDefinitionInSearchScope(document.uri, result.identifier)
-  );
-  if (definition) return { contents: [definition.completion.label] };
 
   const resolved = performanceStats.measure(
     "hover.workspaceLookup",
     () => resolveSymbolAtLazy(document.uri, document, position)
   );
   if (resolved) return { contents: [formatPawnSymbolHover(resolved.symbol)] };
+
+  const definition = performanceStats.measure(
+    "hover.definitionLookup",
+    () => getDefinitionInSearchScope(document.uri, result.identifier)
+  );
+  if (definition) return { contents: [definition.completion.label] };
 
   return undefined;
 };
@@ -2239,12 +2250,11 @@ connection.onDefinition((params: DefinitionParams) =>
       });
     }
 
-    // Function and #define navigation uses the compact source index. Run it
-    // before full Pawn analysis so common cross-file ALT+Click never parses the
-    // entire workspace just to locate a callable declaration.
+    // The first indexed lookup may have skipped an uncached active document.
+    // Retry now that currentFileResolve has populated its analysis cache.
     const indexedDefinition = performanceStats.measure(
-      "definition.navigationIndexLookup",
-      () => doGoToDef(doc, params.position)
+      "definition.indexedFunctionLookupAfterAnalysis",
+      () => resolveIndexedFunctionDefinition(doc, params.position)
     );
     if (indexedDefinition) return indexedDefinition;
 
