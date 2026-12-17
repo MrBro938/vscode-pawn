@@ -1840,8 +1840,18 @@ const getNavigationMatches = (
   // over #define, and the first matching declaration in URI order wins.
   // Unlike the old aggregate scope index, stop as soon as a function is found.
   // This avoids building maps for every file on common Hover/definition calls.
+  // Search the active compiler scope first, then configured external include
+  // directories. Those files are indexed by the extension but may not be
+  // reachable from this document's include-graph closure (for example, when a
+  // shared include is consumed by the parent gamemode or a sibling module).
   const visibleUris = getFunctionSearchUris(uri);
-  for (const visibleUri of visibleUris) {
+  const searchUris = new Set(visibleUris);
+  configuredIncludeFileUris.forEach((includeUri) => searchUris.add(includeUri));
+
+  for (const visibleUri of searchUris) {
+    if (!visibleUris.has(visibleUri)) {
+      performanceStats.count("navigation.externalIncludeFallbackFiles");
+    }
     performanceStats.count("navigation.scopeIndexFilesVisited");
     const sourceIndex = getNavigationSourceIndex(visibleUri);
     if (!sourceIndex) continue;
