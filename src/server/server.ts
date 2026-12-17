@@ -1339,6 +1339,68 @@ const resolveSymbolAt = (
   };
 };
 
+/**
+ * Resolve a cross-file symbol without eagerly parsing every file in the search
+ * scope. Files are analyzed in the configured compiler/search order and the
+ * walk stops as soon as the first matching declaration is found.
+ *
+ * References/Rename still use getWorkspaceAnalyses because they need every
+ * file's token stream. Definition and Hover only need one declaration.
+ */
+const resolveSymbolAtLazy = (
+  uri: string,
+  document: TextDocument,
+  position: Position
+): { symbol: PawnSymbol; symbolUri: string } | undefined =>
+  performanceStats.measure("workspace.lazyResolution", () => {
+    const currentAnalysis = getAnalysis(uri);
+    if (!currentAnalysis) return undefined;
+
+    const offset = document.offsetAt(position);
+    const currentSymbol = resolvePawnSymbol(
+      currentAnalysis,
+      uri,
+      offset,
+      [currentAnalysis]
+    );
+    if (currentSymbol) return { symbol: currentSymbol, symbolUri: uri };
+
+    const tokenMatch = findPawnTokenAtOffset(currentAnalysis.tokens, offset);
+    if (!tokenMatch || tokenMatch.token.kind !== "identifier") return undefined;
+
+    const visibleUris = getFunctionSearchUris(uri);
+    for (const candidateUri of visibleUris) {
+      if (candidateUri === uri) continue;
+      performanceStats.count("workspace.lazyFilesVisited");
+
+      const cachedBefore = getCachedAnalysis(candidateUri);
+      const candidateText = getDocumentText(candidateUri);
+      if (candidateText !== undefined &&
+          (!cachedBefore || cachedBefore.text !== candidateText)) {
+        performanceStats.count("workspace.lazyFilesParsedOnDemand");
+      }
+
+      const candidateAnalysis = performanceStats.measure(
+        "workspace.lazyGetAnalysis",
+        () => getAnalysis(candidateUri)
+      );
+      if (!candidateAnalysis) continue;
+
+      const symbol = resolvePawnSymbol(
+        currentAnalysis,
+        uri,
+        offset,
+        [candidateAnalysis]
+      );
+      if (symbol) {
+        performanceStats.count("workspace.lazyResolutionEarlyExit");
+        return { symbol, symbolUri: candidateUri };
+      }
+    }
+
+    return undefined;
+  });
+
 const symbolOccurrences = (
   uri: string,
   symbol: PawnSymbol,
@@ -1880,26 +1942,10 @@ const doHover = (
       return { contents: [formatPawnSymbolHover(currentSymbol)] };
     }
 
-    // Only load wider include/parent scopes when the symbol is not declared
-    // in the active file. Ordinary local-variable Hover stays lightweight.
-    const workspace = performanceStats.measure(
-      "hover.workspaceLookup",
-      () => getWorkspaceAnalyses(document.uri)
-    );
-    const includedSymbol = performanceStats.measure(
-      "hover.includedSymbolResolve",
-      () => resolvePawnSymbol(
-        currentAnalysis,
-        document.uri,
-        cursorIndex,
-        workspace.map((entry) => entry.analysis)
-      )
-    );
-    if (includedSymbol) {
-      return { contents: [formatPawnSymbolHover(includedSymbol)] };
-    }
   }
 
+  // Resolve functions and macros through the compact navigation index before
+  // attempting cross-file Pawn analysis.
   const snip = performanceStats.measure(
     "hover.functionLookup",
     () => getFunctionInSearchScope(document.uri, result.identifier)
@@ -1918,6 +1964,12 @@ const doHover = (
     () => getDefinitionInSearchScope(document.uri, result.identifier)
   );
   if (definition) return { contents: [definition.completion.label] };
+
+  const resolved = performanceStats.measure(
+    "hover.workspaceLookup",
+    () => resolveSymbolAtLazy(document.uri, document, position)
+  );
+  if (resolved) return { contents: [formatPawnSymbolHover(resolved.symbol)] };
 
   return undefined;
 };
@@ -2187,21 +2239,23 @@ connection.onDefinition((params: DefinitionParams) =>
       });
     }
 
+    // Function and #define navigation uses the compact source index. Run it
+    // before full Pawn analysis so common cross-file ALT+Click never parses the
+    // entire workspace just to locate a callable declaration.
+    const indexedDefinition = performanceStats.measure(
+      "definition.navigationIndexLookup",
+      () => doGoToDef(doc, params.position)
+    );
+    if (indexedDefinition) return indexedDefinition;
+
     const resolved = performanceStats.measure(
       "definition.workspaceResolve",
-      () => resolveSymbolAt(doc.uri, doc, params.position)
+      () => resolveSymbolAtLazy(doc.uri, doc, params.position)
     );
     if (resolved) {
-      const targetAnalysis = resolved.workspace.find(
-        (entry) => entry.uri === resolved.symbolUri
-      )?.analysis;
+      const targetText = getDocumentText(resolved.symbolUri) || "";
       const targetDocument = documents.get(resolved.symbolUri) ||
-        TextDocument.create(
-          resolved.symbolUri,
-          "pawn",
-          1,
-          targetAnalysis?.text || ""
-        );
+        TextDocument.create(resolved.symbolUri, "pawn", 1, targetText);
 
       return Location.create(resolved.symbolUri, {
         start: targetDocument.positionAt(resolved.symbol.start),
@@ -2209,7 +2263,7 @@ connection.onDefinition((params: DefinitionParams) =>
       });
     }
 
-    return doGoToDef(doc, params.position);
+    return undefined;
   })
 );
 
